@@ -25,8 +25,149 @@ L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
   attribution: "&copy; OpenStreetMap contributors",
 }).addTo(map);
 const marker = L.circleMarker([0, 0], { radius: 8, weight: 3, fillOpacity: 0.9 });
-const trail = L.polyline([], { weight: 3, opacity: 0.6 }).addTo(map);
+const tripsLayer = L.layerGroup().addTo(map);
 let centred = false;
+
+// --- Trips -------------------------------------------------------------------
+// History has a point per report: every minute while driving/moved, every 5-10 min parked.
+// A trip is a run of driving/moved points; a gap over TRIP_GAP_S or a parked point ends it.
+const TRIP_GAP_S = 15 * 60;
+const MOVING = new Set(["driving", "moved"]);
+const TRIP_COLOURS = ["#2563eb", "#db2777", "#059669", "#d97706", "#7c3aed", "#0891b2"];
+let trips = [];
+let selectedTrip = null;  // index into trips, or null for all
+
+function distM(a, b) {
+  const R = 6371000, k = Math.PI / 180;
+  const x = (b.lon - a.lon) * k * Math.cos((a.lat + b.lat) * 0.5 * k);
+  const y = (b.lat - a.lat) * k;
+  return R * Math.sqrt(x * x + y * y);
+}
+
+function bearingDeg(a, b) {
+  const k = Math.PI / 180;
+  const y = Math.sin((b.lon - a.lon) * k) * Math.cos(b.lat * k);
+  const x = Math.cos(a.lat * k) * Math.sin(b.lat * k) -
+    Math.sin(a.lat * k) * Math.cos(b.lat * k) * Math.cos((b.lon - a.lon) * k);
+  return (Math.atan2(y, x) / k + 360) % 360;
+}
+
+function splitTrips(points) {
+  const out = [];
+  let cur = null;
+  let lastParked = null;  // where it sat before moving, so the trip starts at the right place
+  for (const p of points) {
+    if (!MOVING.has(p.mode)) {
+      if (cur) { out.push(cur); cur = null; }
+      lastParked = p;
+      continue;
+    }
+    if (cur && p.t - cur.pts[cur.pts.length - 1].t > TRIP_GAP_S) { out.push(cur); cur = null; }
+    if (!cur) {
+      cur = { pts: [] };
+      if (lastParked && p.t - lastParked.t <= TRIP_GAP_S) cur.pts.push(lastParked);
+    }
+    cur.pts.push(p);
+  }
+  if (cur) out.push(cur);
+  for (const trip of out) {
+    // Drop the tail where it sat still before the device noticed (e.g. moved -> parked_recent
+    // waits several minutes), so the end time is when it actually stopped.
+    const pts = trip.pts;
+    while (pts.length > 2 && distM(pts[pts.length - 2], pts[pts.length - 1]) < 30) pts.pop();
+    trip.km = pts.slice(1).reduce((s, p, i) => s + distM(pts[i], p), 0) / 1000;
+    trip.start = pts[0].t;
+    trip.end = pts[pts.length - 1].t;
+  }
+  return out.filter((t) => t.pts.length >= 2 && t.km >= 0.2);
+}
+
+const timeFmt = (t) => new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+const dayFmt = (t) => new Date(t * 1000).toLocaleDateString([], { weekday: "short" });
+
+function arrowIcon(colour, deg) {
+  return L.divIcon({
+    className: "trip-arrow",
+    iconSize: [20, 20],
+    iconAnchor: [10, 10],
+    // A disc in the trip's colour with a white chevron, so it stands out on the line.
+    html: `<svg viewBox="0 0 20 20" width="20" height="20" style="transform:rotate(${deg.toFixed(0)}deg)">` +
+      `<circle cx="10" cy="10" r="9" fill="${colour}" stroke="#fff" stroke-width="1.5"/>` +
+      `<path d="M6 12.5 L10 6 L14 12.5" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+  });
+}
+
+function drawTrip(trip, colour, faded) {
+  const g = L.layerGroup();
+  const ll = trip.pts.map((p) => [p.lat, p.lon]);
+  const opacity = faded ? 0.35 : 0.9;
+  L.polyline(ll, { color: colour, weight: 4, opacity }).addTo(g)
+    .bindTooltip(`${dayFmt(trip.start)} ${timeFmt(trip.start)} → ${timeFmt(trip.end)} · ${trip.km.toFixed(1)} km`, { sticky: true });
+  if (!faded) {
+    // A chevron every ~10 % of the trip (at least 300 m apart), pointing the way it went.
+    const spacing = Math.max(300, (trip.km * 1000) / 10);
+    let next = spacing / 2, run = 0;
+    for (let i = 1; i < trip.pts.length; i++) {
+      const a = trip.pts[i - 1], b = trip.pts[i];
+      const d = distM(a, b);
+      while (d > 0 && run + d >= next) {
+        const f = (next - run) / d;
+        const at = [a.lat + (b.lat - a.lat) * f, a.lon + (b.lon - a.lon) * f];
+        L.marker(at, { icon: arrowIcon(colour, bearingDeg(a, b)), interactive: false, keyboard: false }).addTo(g);
+        next += spacing;
+      }
+      run += d;
+    }
+  }
+  const first = trip.pts[0], last = trip.pts[trip.pts.length - 1];
+  L.circleMarker([first.lat, first.lon], { radius: 6, color: colour, weight: 3, fillColor: "#fff", fillOpacity: 1, opacity })
+    .bindTooltip(`Start ${timeFmt(trip.start)}`).addTo(g);
+  L.circleMarker([last.lat, last.lon], { radius: 6, color: "#fff", weight: 2, fillColor: colour, fillOpacity: faded ? 0.4 : 1 })
+    .bindTooltip(`End ${timeFmt(trip.end)}`).addTo(g);
+  return g;
+}
+
+function renderTrips() {
+  tripsLayer.clearLayers();
+  trips.forEach((trip, i) => {
+    const show = selectedTrip === null || selectedTrip === i;
+    if (!show) return;
+    // With all trips shown, older ones are faded so the latest stands out.
+    const faded = selectedTrip === null && i < trips.length - 1;
+    tripsLayer.addLayer(drawTrip(trip, trip.colour, faded));
+  });
+  // The latest trip is drawn last, so it sits on top.
+  const list = $("tripList");
+  list.replaceChildren();
+  $("tripsCard").hidden = trips.length === 0;
+  [...trips].reverse().forEach((trip) => {
+    const i = trips.indexOf(trip);
+    const li = document.createElement("li");
+    const btn = document.createElement("button");
+    btn.className = "trip" + (selectedTrip === i ? " selected" : "");
+    const mins = Math.max(1, Math.round((trip.end - trip.start) / 60));
+    btn.innerHTML = `<span class="swatch" style="background:${trip.colour}"></span>` +
+      `<span class="when">${dayFmt(trip.start)} ${timeFmt(trip.start)} → ${timeFmt(trip.end)}</span>` +
+      `<span class="muted">${trip.km.toFixed(1)} km · ${mins} min</span>`;
+    btn.onclick = () => selectTrip(selectedTrip === i ? null : i);
+    li.append(btn);
+    list.append(li);
+  });
+  $("allTrips").hidden = selectedTrip === null;
+}
+
+function selectTrip(i) {
+  selectedTrip = i;
+  renderTrips();
+  if (i !== null) map.fitBounds(L.latLngBounds(trips[i].pts.map((p) => [p.lat, p.lon])), { padding: [30, 30] });
+}
+
+function setHistory(points) {
+  trips = splitTrips(points);
+  trips.forEach((t, i) => { t.colour = TRIP_COLOURS[i % TRIP_COLOURS.length]; });
+  if (selectedTrip !== null && selectedTrip >= trips.length) selectedTrip = null;
+  renderTrips();
+}
 
 // --- Rendering ---------------------------------------------------------------
 function ago(ms) {
@@ -259,9 +400,9 @@ function startListening() {
     const pts = [];
     snap.forEach((c) => {
       const v = c.val();
-      if (v.lat != null) pts.push([v.lat, v.lon]);
+      if (v.lat != null) pts.push({ t: parseInt(c.key, 10), lat: v.lat, lon: v.lon, mode: v.mode });
     });
-    trail.setLatLngs(pts);
+    setHistory(pts);
   });
 
   const weekAgo = String(Math.floor(Date.now() / 1000) - 7 * 24 * 3600);
@@ -286,6 +427,7 @@ async function sendCommand(action, extra = {}) {
   }
 }
 
+$("allTrips").onclick = () => selectTrip(null);
 $("ping").onclick = () => sendCommand("ping");
 $("locate").onclick = () => sendCommand("locate");
 $("setInterval").onclick = () => sendCommand("interval", { value: Number($("interval").value) });

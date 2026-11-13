@@ -31,6 +31,13 @@
   .tile .value { font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; }
   .tile .sub { color: var(--muted); font-size: 12px; }
   #map { height: 360px; border-radius: 10px; border: 1px solid var(--border); }
+  .trip-arrow { background: none; border: none; }
+  .trip-arrow svg { display: block; filter: drop-shadow(0 0 1px rgba(0,0,0,.4)); }
+  #tripList { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+  button.trip { width: 100%; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; text-align: left; }
+  button.trip .when { font-weight: 600; }
+  button.trip.selected { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
+  .swatch { width: 14px; height: 14px; border-radius: 4px; flex: none; }
   button, select { font: inherit; padding: 8px 14px; border-radius: 8px; border: 1px solid var(--border);
                    background: var(--card); color: var(--text); cursor: pointer; }
   button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
@@ -88,6 +95,15 @@
     </section>
 
     <div id="map"></div>
+
+    <section class="card" id="tripsCard" hidden>
+      <div class="row" style="justify-content:space-between">
+        <h2 style="margin:0">Trips (last 24 h)</h2>
+        <button id="allTrips" hidden>Show all</button>
+      </div>
+      <p class="muted" style="margin:6px 0 8px">Arrows show the direction of travel; hollow dot = start, filled dot = end. Tap a trip to show only that one.</p>
+      <ul id="tripList"></ul>
+    </section>
 
     <section class="card">
       <h2>Commands</h2>
