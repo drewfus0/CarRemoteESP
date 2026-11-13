@@ -1,0 +1,47 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+
+    "acl": {
+      ".read": false,
+      ".write": false
+    },
+
+    "ota": {
+      "$car": {
+        ".read": "auth != null && (auth.uid === root.child('acl').child($car).child('owner').val() || auth.uid === root.child('acl').child($car).child('device').val())",
+        ".write": false
+      }
+    },
+
+    "cars": {
+      "$car": {
+        ".read": "auth != null && (auth.uid === root.child('acl').child($car).child('owner').val() || auth.uid === root.child('acl').child($car).child('device').val())",
+
+        "status": {
+          ".write": "auth != null && auth.uid === root.child('acl').child($car).child('device').val()"
+        },
+        "history": {
+          ".write": "auth != null && (auth.uid === root.child('acl').child($car).child('device').val() || auth.uid === root.child('acl').child($car).child('owner').val())"
+        },
+        "ack": {
+          ".write": "auth != null && auth.uid === root.child('acl').child($car).child('device').val()"
+        },
+        "log": { ".write": "auth != null && auth.uid === root.child('acl').child($car).child('device').val()" },
+        "wifiscan": { ".write": "auth != null && auth.uid === root.child('acl').child($car).child('device').val()" },
+        "otaStatus": { ".write": "auth != null && auth.uid === root.child('acl').child($car).child('device').val()" },
+        "diag": {
+          ".write": "auth != null && auth.uid === root.child('acl').child($car).child('device').val()"
+        },
+        "alerts": {
+          ".write": "auth != null && auth.uid === root.child('acl').child($car).child('device').val()"
+        },
+        "cmd": {
+          ".write": "auth != null && auth.uid === root.child('acl').child($car).child('owner').val()",
+          ".validate": "newData.hasChildren(['seq', 'action']) && newData.child('seq').isNumber() && newData.child('action').isString() && newData.child('action').val().length <= 32"
+        }
+      }
+    }
+  }
+}

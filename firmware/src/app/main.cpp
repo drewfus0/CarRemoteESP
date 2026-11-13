@@ -1,0 +1,1266 @@
+// Phase 2.5 firmware: power modes with deep sleep, cabin/motion sensors, a command stream while
+// driving or moving, heat protection, state kept through power loss, and debug commands.
+// Lock/unlock are refused until Phase 4 (signed commands).
+//
+// Life cycle: every wake from deep sleep runs setup() from the top. Parked modes do one check-in
+// (report + command poll) and go back to sleep. Awake modes (DRIVING, MOVED) continue in loop().
+
+#include <Arduino.h>
+#include <ArduinoJson.h>
+#include <Board.h>
+#include <Modem.h>
+#include <Preferences.h>
+#include <TlsClient.h>
+#include <driver/rtc_io.h>
+#include <esp_sleep.h>
+#include <esp_task_wdt.h>
+
+#include "config.h"
+#include "firebase.h"
+#include "log.h"
+#include "ota.h"
+#include "sensors.h"
+#include "stream.h"
+#include "wifi_link.h"
+
+static AtPort at;
+static Modem modem(at);
+static TlsClient tls(at, 0);        // requests over cellular
+static TlsClient streamTls(at, 1);  // command stream (cellular only)
+static WifiHttps wifiHttps;         // requests over Wi-Fi (parked check-ins, OTA)
+static Preferences prefs;
+static FirebaseClient fb(tls, prefs);
+static CommandStream stream(streamTls, fb);
+static Sensors sensors;
+
+static const String CAR_PATH = String("/cars/") + CAR_ID;
+
+enum class Mode : uint8_t { Driving, Moved, Recent, Parked, LowBatt, Shutdown };
+enum class Override : uint8_t { Auto, Driving, Parked };
+enum class Heat : uint8_t { Ok, Hot, Critical };
+
+static const char* modeName(Mode m) {
+  static const char* names[] = {"driving", "moved", "parked_recent", "parked", "low_batt", "shutdown"};
+  return names[(int)m];
+}
+static const char* overrideName(Override o) {
+  static const char* names[] = {"auto", "driving", "parked"};
+  return names[(int)o];
+}
+static const char* heatName(Heat h) {
+  static const char* names[] = {"ok", "hot", "critical"};
+  return names[(int)h];
+}
+static bool isAwakeMode(Mode m) { return m == Mode::Driving || m == Mode::Moved; }
+
+// Trip state that must survive power loss (A2). Mirrored to flash only when it changes.
+struct Trip {
+  uint32_t savedEpoch;
+  uint32_t movedUntilEpoch;
+  uint32_t lastMovedAlertEpoch;
+  uint32_t ignOffEpoch;
+  double anchorLat, anchorLon;
+  bool anchorSet;
+  bool cabinHot;  // cabin heat alert sent; re-arms when it cools
+};
+// Data counters, saved to flash at most hourly.
+struct Counters {
+  uint32_t bytes;       // cellular HTTP payload bytes from previous wakes
+  uint32_t opens;       // cellular TLS handshakes from previous wakes
+  uint32_t sinceEpoch;  // when counting started (0 = unknown)
+  uint32_t wifiBytes;   // Wi-Fi payload bytes (not charged)
+};
+
+// State kept through deep sleep (cleared on power loss). Plain data only: RTC variables with
+// constructors would be re-initialised on every wake.
+struct RtcState {
+  uint32_t magic;
+  uint32_t wakes;
+  uint32_t lastFixEpoch;  // 0 = no fix yet, 1 = fix taken before the clock was set
+  double lat, lon;
+  float hdop, speedKmh;
+  int32_t sats;
+  float moveM;  // distance of the latest good fix from the anchor
+  uint8_t lastMode;
+  uint8_t heat;
+  bool lowBattAlerted;
+  bool fixRequested;
+  bool restoredUnchecked;  // trip restored from flash; check its age once the clock is known
+  Trip trip, tripSaved;
+  Counters counters;
+  uint32_t countersSavedEpoch;
+  // Debug fake values (A5): active while now < *Until.
+  int32_t fakeBattMv;
+  uint32_t fakeBattUntil;
+  float fakeBoardC;
+  uint32_t fakeBoardUntil;
+  bool modemRadioOff;  // CFUN=0 (on Wi-Fi, critical heat or shutdown)
+  uint8_t failStreak;  // parked check-ins failed in a row
+};
+RTC_DATA_ATTR static RtcState rtc;
+static constexpr uint32_t RTC_MAGIC = 0xCA7C0DE5;
+static constexpr uint32_t TRIP_VERSION = 1;
+
+static Mode mode = Mode::Parked;
+static Override override_ = Override::Auto;
+static uint32_t parkedIntervalS = DEFAULT_PARKED_INTERVAL_S;
+static float hotAlertC = HOT_ALERT_DEFAULT_C;
+static uint32_t lastReportMs = 0;
+static uint32_t consecutiveFailures = 0;
+static uint32_t fixMs = 0;  // millis() of a fix taken before the clock was set
+static float wakeBoardC = NAN;  // chip temperature at wake, before the modem warms it
+static bool networkUp = false;
+static bool gnssOn = false;
+static bool modemReady = false;  // UART open and modem answering
+static String wakeModemState;     // modem CFUN/GNSS/CSCLK as found at wake (power hunt)
+static bool rebootPending = false;
+static bool diagPending = false;
+static bool logPending = false;       // upload the log after the current command/report
+static const char* logReason = "request";
+static bool wifiScanPending = false;
+static bool onWifi = false;           // fb is using Wi-Fi for this check-in
+
+// Alerts waiting to be sent with the next report.
+struct Alert {
+  const char* type;
+  float value;
+};
+static Alert alerts[4];
+static int alertCount = 0;
+
+static void addAlert(const char* type, float value = NAN) {
+  for (int i = 0; i < alertCount; i++)
+    if (!strcmp(alerts[i].type, type)) return;
+  if (alertCount < 4) alerts[alertCount++] = {type, value};
+}
+static bool alertQueued(const char* type) {
+  for (int i = 0; i < alertCount; i++)
+    if (!strcmp(alerts[i].type, type)) return true;
+  return false;
+}
+
+// This board's LED takes red and green the other way round from neopixelWrite's order (drive test
+// 2026-11-13: successful reports showed red, failures green), so swap them here.
+static void led(uint8_t r, uint8_t g, uint8_t b) { neopixelWrite(PIN_RGB_LED, g, r, b); }
+
+static bool ignitionOn() { return digitalRead(PIN_IGN_SENSE) == LOW; }
+
+// ---------------------------------------------------------------------------
+// Fake values (A5)
+
+static bool fakeBattActive() { return rtc.fakeBattUntil && nowEpoch() < rtc.fakeBattUntil; }
+static bool fakeBoardActive() { return rtc.fakeBoardUntil && nowEpoch() < rtc.fakeBoardUntil; }
+
+static void expireFakes() {
+  uint32_t now = nowEpoch();
+  if (rtc.fakeBattUntil && now >= rtc.fakeBattUntil) rtc.fakeBattUntil = 0;
+  if (rtc.fakeBoardUntil && now >= rtc.fakeBoardUntil) rtc.fakeBoardUntil = 0;
+}
+
+static bool readBattery(int& mv, float& pct) {
+  bool ok = sensors.readBattery(mv, pct);
+  if (fakeBattActive()) {
+    mv = rtc.fakeBattMv;
+    pct = constrain((mv - 3300) / 9.0f, 0.0f, 100.0f);  // rough, for display only
+    return true;
+  }
+  return ok;
+}
+
+static int batteryMv() {
+  int mv;
+  float pct;
+  return readBattery(mv, pct) ? mv : 0;
+}
+
+static float boardC(bool live) {
+  if (fakeBoardActive()) return rtc.fakeBoardC;
+  return live || isnan(wakeBoardC) ? temperatureRead() : wakeBoardC;
+}
+
+// ---------------------------------------------------------------------------
+// Persistence (A2)
+
+static void saveTrip(bool force = false) {
+  Trip& t = rtc.trip;
+  Trip& s = rtc.tripSaved;
+  // Moved-until creeps forward every minute while moving; only save it if it changed a lot.
+  bool changed = t.anchorSet != s.anchorSet || t.anchorLat != s.anchorLat ||
+                 t.anchorLon != s.anchorLon || t.lastMovedAlertEpoch != s.lastMovedAlertEpoch ||
+                 t.ignOffEpoch != s.ignOffEpoch || t.cabinHot != s.cabinHot ||
+                 (t.movedUntilEpoch > s.movedUntilEpoch ? t.movedUntilEpoch - s.movedUntilEpoch
+                                                        : s.movedUntilEpoch - t.movedUntilEpoch) > 300;
+  if (!changed && !force) return;
+  uint32_t now = nowEpoch();
+  if (now) t.savedEpoch = now;
+  prefs.putUInt("tripver", TRIP_VERSION);
+  prefs.putBytes("trip", &t, sizeof(t));
+  s = t;
+  LOG("[state] trip saved\n");
+}
+
+static void saveCounters(bool force = false) {
+  uint32_t now = nowEpoch();
+  if (!force && now && now - rtc.countersSavedEpoch < COUNTER_SAVE_S) return;
+  Counters c = rtc.counters;
+  c.bytes += tls.bytesSent + tls.bytesRecv + streamTls.bytesSent + streamTls.bytesRecv;
+  c.opens += tls.opens + streamTls.opens;
+  c.wifiBytes += wifiHttps.bytesSent + wifiHttps.bytesRecv;
+  prefs.putBytes("counters", &c, sizeof(c));
+  rtc.countersSavedEpoch = now;
+}
+
+static void restoreFromFlash() {
+  if (prefs.getUInt("tripver", 0) == TRIP_VERSION && prefs.getBytesLength("trip") == sizeof(Trip)) {
+    prefs.getBytes("trip", &rtc.trip, sizeof(Trip));
+    rtc.tripSaved = rtc.trip;
+    rtc.restoredUnchecked = true;
+    LOG("[state] restored trip from flash (anchor %s, saved %lu)\n",
+                  rtc.trip.anchorSet ? "set" : "none", rtc.trip.savedEpoch);
+  }
+  if (prefs.getBytesLength("counters") == sizeof(Counters)) prefs.getBytes("counters", &rtc.counters, sizeof(Counters));
+}
+
+// Once the clock is known after a power-on, drop restored state that is too old to trust.
+static void checkRestoredAge() {
+  uint32_t now = nowEpoch();
+  if (!rtc.restoredUnchecked || !now) return;
+  rtc.restoredUnchecked = false;
+  if (!rtc.counters.sinceEpoch) rtc.counters.sinceEpoch = now;
+  if (rtc.trip.savedEpoch && now - rtc.trip.savedEpoch > STATE_STALE_S) {
+    LOG("[state] restored trip is stale; dropping anchor and moved state\n");
+    rtc.trip.anchorSet = false;
+    rtc.trip.movedUntilEpoch = 0;
+    rtc.trip.ignOffEpoch = 0;
+    saveTrip(true);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Modes and heat
+
+static Heat evalHeat(float c) {
+  Heat prev = (Heat)rtc.heat;
+  if (c >= BOARD_CRIT_C) return Heat::Critical;
+  if (prev == Heat::Critical && c >= BOARD_CRIT_CLEAR_C) return Heat::Critical;
+  if (c >= BOARD_HOT_C) return Heat::Hot;
+  if (prev != Heat::Ok && c >= BOARD_HOT_CLEAR_C) return Heat::Hot;
+  return Heat::Ok;
+}
+
+static void updateHeat(bool live) {
+  float c = boardC(live);
+  Heat next = evalHeat(c);
+  Heat prev = (Heat)rtc.heat;
+  if (next != prev) {
+    LOG("[heat] board %.1f C: %s -> %s\n", c, heatName(prev), heatName(next));
+    if (prev == Heat::Ok) addAlert("board_hot", c);
+    rtc.heat = (uint8_t)next;
+  }
+}
+
+static uint32_t intervalFor(Mode m) {
+  uint32_t s;
+  switch (m) {
+    case Mode::Driving: return DRIVING_REPORT_S;
+    case Mode::Moved: return MOVED_REPORT_S;
+    case Mode::Recent: s = RECENT_INTERVAL_S; break;
+    case Mode::LowBatt: s = LOW_BATT_INTERVAL_S; break;
+    case Mode::Shutdown: return 0;
+    default: s = parkedIntervalS;
+  }
+  if ((Heat)rtc.heat != Heat::Ok) s = max(s, HOT_MIN_INTERVAL_S);
+  return s;
+}
+
+static Mode decideMode() {
+  if (override_ == Override::Driving) return Mode::Driving;
+  if (override_ == Override::Auto && ignitionOn()) return Mode::Driving;
+  int mv = batteryMv();
+  if (mv) {
+    Mode last = (Mode)rtc.lastMode;
+    bool wasLow = last == Mode::LowBatt || last == Mode::Shutdown;
+    if (mv < SHUTDOWN_MV + (last == Mode::Shutdown ? BATT_HYSTERESIS_MV : 0)) return Mode::Shutdown;
+    if (mv < LOW_BATT_MV + (wasLow ? BATT_HYSTERESIS_MV : 0)) return Mode::LowBatt;
+  }
+  uint32_t now = nowEpoch();
+  if (now && now < rtc.trip.movedUntilEpoch) return Mode::Moved;
+  if (now && rtc.trip.ignOffEpoch && now - rtc.trip.ignOffEpoch < RECENT_WINDOW_S) return Mode::Recent;
+  return Mode::Parked;
+}
+
+// Stream: always while driving; while moved only if the board isn't hot (A6).
+static bool wantStream() {
+  return mode == Mode::Driving || (mode == Mode::Moved && (Heat)rtc.heat == Heat::Ok);
+}
+
+static uint32_t dataBytesEstimate() {
+  uint32_t bytes = rtc.counters.bytes + tls.bytesSent + tls.bytesRecv + streamTls.bytesSent + streamTls.bytesRecv;
+  return bytes + (rtc.counters.opens + tls.opens + streamTls.opens) * TLS_HANDSHAKE_BYTES;
+}
+
+static uint32_t wifiBytes() { return rtc.counters.wifiBytes + wifiHttps.bytesSent + wifiHttps.bytesRecv; }
+
+// Raise a "moved" alert unless one went out recently.
+static void movedAlert(const char* type) {
+  uint32_t now = nowEpoch();
+  if (!now || alertQueued("moved") || alertQueued("moved_gps") || alertQueued("moved_wifi")) return;
+  if (rtc.trip.lastMovedAlertEpoch && now - rtc.trip.lastMovedAlertEpoch < MOVED_ALERT_QUIET_S) return;
+  addAlert(type);
+  rtc.trip.lastMovedAlertEpoch = now;
+}
+
+// ---------------------------------------------------------------------------
+// Network and GNSS
+
+static bool ensureNetwork(uint32_t timeoutMs) {
+  if (networkUp && modem.isAttached()) return true;
+  if (!modemReady) return false;
+  led(0, 0, 40);
+  networkUp = modem.isAttached() || modem.attach(timeoutMs);  // attach() also turns the radio on
+  if (networkUp) {
+    rtc.modemRadioOff = false;
+    NetInfo n = modem.netInfo();
+    LOG("[net] up: %s %s CSQ %d RSRP %d\n", n.plmn.c_str(), n.band.c_str(), n.csq, n.rsrp);
+    tls.start();
+    // Also mark the stream client started, so its close() really closes session 1 on the modem;
+    // otherwise a reopen (or the first open after deep sleep) finds the session still in use.
+    streamTls.start();
+  } else {
+    LOG("[net] attach failed\n");
+  }
+  return networkUp;
+}
+
+// Requests over cellular (awake modes, or when there's no Wi-Fi).
+static void useCell() {
+  if (!onWifi && &fb.transport() == &tls) return;
+  wifiHttps.close();
+  wifilink::off();
+  onWifi = false;
+  fb.setTransport(tls);
+}
+
+// Parked check-in link (A7): known Wi-Fi if in range, with the modem radio off; else cellular.
+static bool ensureParkedLink() {
+  if (onWifi && wifilink::up()) return true;
+  if (wifilink::configured() && wifilink::connect(8000)) {
+    onWifi = true;
+    fb.setTransport(wifiHttps);
+    if (modemReady && !rtc.modemRadioOff) {
+      at.cmd("AT+CFUN=0", nullptr, 10000);  // no need to stay registered while on Wi-Fi
+      rtc.modemRadioOff = true;
+      networkUp = false;
+      LOG("[net] on Wi-Fi; modem radio off\n");
+    }
+    return true;
+  }
+  useCell();
+  return ensureNetwork(60000);
+}
+
+static void setGnss(bool on) {
+  if (on != gnssOn) gnssOn = modem.gnssPower(on) ? on : gnssOn;
+}
+
+static float distanceM(double lat1, double lon1, double lat2, double lon2) {
+  const double R = 6371000.0, k = M_PI / 180.0;
+  double x = (lon2 - lon1) * k * cos((lat1 + lat2) * 0.5 * k);
+  double y = (lat2 - lat1) * k;
+  return (float)(R * sqrt(x * x + y * y));
+}
+
+// GPS movement detection. Called for every fresh fix. While driving the anchor is cleared; the
+// first good fix after that marks where the car is parked. A later good fix far from it (or a
+// confident speed) starts MOVED tracking and re-anchors there, so continued movement keeps
+// extending MOVED and a stop lets it expire back to parked.
+static void checkGpsMove(const GnssFix& f) {
+  Trip& t = rtc.trip;
+  if (mode == Mode::Driving) {
+    t.anchorSet = false;
+    return;
+  }
+  if (f.sats < GPS_MIN_SATS || f.hdop <= 0 || f.hdop > GPS_MAX_HDOP) return;
+  if (!t.anchorSet) {
+    t.anchorSet = true;
+    t.anchorLat = f.lat;
+    t.anchorLon = f.lon;
+    rtc.moveM = 0;
+    return;
+  }
+  rtc.moveM = distanceM(t.anchorLat, t.anchorLon, f.lat, f.lon);
+  bool fast = f.speedKmh > GPS_MOVE_KMH && f.hdop <= 2.0f;
+  if (rtc.moveM < GPS_MOVE_M && !fast) return;
+
+  LOG("[gnss] moved %.0f m, %.0f km/h\n", rtc.moveM, f.speedKmh);
+  t.anchorLat = f.lat;
+  t.anchorLon = f.lon;
+  uint32_t now = nowEpoch();
+  if (!now) return;
+  if (mode != Mode::Moved) movedAlert("moved_gps");
+  t.movedUntilEpoch = now + MOVED_TRACK_S;
+}
+
+static void storeFix(const GnssFix& f) {
+  checkGpsMove(f);
+  rtc.lat = f.lat;
+  rtc.lon = f.lon;
+  rtc.hdop = f.hdop;
+  rtc.sats = f.sats;
+  rtc.speedKmh = f.speedKmh;
+  uint32_t now = nowEpoch();
+  rtc.lastFixEpoch = now ? now : 1;
+  fixMs = now ? 0 : millis();
+}
+
+static void readGnss() {
+  GnssFix f;
+  if (gnssOn && modem.gnssRead(f)) storeFix(f);
+}
+
+static bool waitForFix(uint32_t timeoutS) {
+  setGnss(true);
+  uint32_t t0 = millis();
+  while (millis() - t0 < timeoutS * 1000) {
+    GnssFix f;
+    if (modem.gnssRead(f)) {
+      storeFix(f);
+      LOG("[gnss] fix in %lus, %d sats\n", (millis() - t0) / 1000, f.sats);
+      return true;
+    }
+    esp_task_wdt_reset();
+    delay(2000);
+  }
+  LOG("[gnss] no fix\n");
+  return false;
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostics (A5)
+
+// Text of an AT response without the echo of the prefix and the final OK.
+static String atText(const char* command, const char* prefix) {
+  String r;
+  if (!at.cmd(command, &r, 3000)) return "ERROR";
+  int i = prefix ? r.indexOf(prefix) : -1;
+  if (i >= 0) r = r.substring(i + strlen(prefix));
+  int ok = r.lastIndexOf("OK");
+  if (ok >= 0) r = r.substring(0, ok);
+  r.replace("\r", "");
+  r.replace("\n", " ");
+  r.trim();
+  return r;
+}
+
+static bool writeDiag() {
+  bool prev = at.verbose;
+  at.verbose = false;
+  JsonDocument doc;
+  JsonObject d = doc["diag"].to<JsonObject>();
+  d["ts"][".sv"] = "timestamp";
+  d["fw"] = FW_VERSION;
+  d["built"] = __DATE__ " " __TIME__;
+  d["modemRev"] = atText("AT+CGMR", "+CGMR:");
+  d["iccid"] = atText("AT+CICCID", "+ICCID:");
+  d["cpsi"] = atText("AT+CPSI?", "+CPSI:");
+  d["pdp"] = atText("AT+CGDCONT?", "+CGDCONT:");
+  d["ip"] = atText("AT+CGPADDR=1", "+CGPADDR:");
+  d["cereg"] = atText("AT+CEREG?", "+CEREG:");
+  d["psm"] = atText("AT+CPSMS?", "+CPSMS:");
+  d["cfun"] = atText("AT+CFUN?", "+CFUN:");
+  d["csclk"] = atText("AT+CSCLK?", "+CSCLK:");
+  d["gnssPwr"] = atText("AT+CGNSSPWR?", "+CGNSSPWR:");
+  d["wakeModem"] = wakeModemState;
+  at.verbose = prev;
+  NetInfo n = modem.netInfo();
+  d["csq"] = n.csq;
+  d["rsrp"] = n.rsrp;
+  d["reset"] = (int)esp_reset_reason();
+  d["uptimeS"] = millis() / 1000;
+  d["wakes"] = rtc.wakes;
+  d["heap"] = ESP.getFreeHeap();
+  d["psram"] = ESP.getFreePsram();
+  d["mode"] = modeName(mode);
+  d["override"] = overrideName(override_);
+  d["parkedIntervalS"] = parkedIntervalS;
+  d["hotAlertC"] = hotAlertC;
+  d["heat"] = heatName((Heat)rtc.heat);
+  d["wakeBoardC"] = serialized(String(wakeBoardC, 1));
+  d["liveBoardC"] = serialized(String(temperatureRead(), 1));
+  d["cmdseq"] = prefs.getULong64("cmdseq", 0);
+  d["net"] = onWifi ? "wifi" : "cell";
+  d["modemRadio"] = rtc.modemRadioOff ? "off" : "on";
+  d["wifiConfigured"] = wifilink::configured();
+  if (onWifi) {
+    d["wifiSsid"] = wifilink::ssid();
+    d["wifiRssi"] = wifilink::rssi();
+  }
+  d["wifiLastHome"] = wifilink::lastWasHome();
+  d["fwSlot"] = ota::slot();
+  d["otaState"] = ota::state();
+  d["otaPendingVerify"] = ota::pendingVerify();
+  d["logBytes"] = logBytes();
+  d["logLevel"] = logDebug() ? "debug" : "info";
+  JsonObject sn = d["sensors"].to<JsonObject>();
+  sn["gauge"] = sensors.hasGauge();
+  sn["cabin"] = sensors.cabinSensor();
+  sn["motion"] = sensors.hasMotion();
+  int mv;
+  float pct;
+  if (sensors.readBattery(mv, pct)) {
+    sn["battMv"] = mv;
+    sn["battPct"] = serialized(String(pct, 0));
+  }
+  JsonObject t = d["trip"].to<JsonObject>();
+  t["anchorSet"] = rtc.trip.anchorSet;
+  if (rtc.trip.anchorSet) {
+    t["anchorLat"] = serialized(String(rtc.trip.anchorLat, 6));
+    t["anchorLon"] = serialized(String(rtc.trip.anchorLon, 6));
+  }
+  t["moveM"] = (int)rtc.moveM;
+  t["movedUntil"] = rtc.trip.movedUntilEpoch;
+  t["lastMovedAlert"] = rtc.trip.lastMovedAlertEpoch;
+  t["ignOff"] = rtc.trip.ignOffEpoch;
+  t["cabinHot"] = rtc.trip.cabinHot;
+  t["saved"] = rtc.trip.savedEpoch;
+  JsonObject c = d["counters"].to<JsonObject>();
+  c["dataKB"] = dataBytesEstimate() / 1024;
+  c["wifiKB"] = wifiBytes() / 1024;
+  c["since"] = rtc.counters.sinceEpoch;
+  c["savedAt"] = rtc.countersSavedEpoch;
+  String body;
+  serializeJson(doc, body);
+  bool ok = fb.patch(CAR_PATH, body);
+  LOG("[diag] %s (%u bytes)\n", ok ? "written" : "FAILED", body.length());
+  return ok;
+}
+
+// Uploads the RTC log buffer to /cars/<car>/log (A8).
+static bool uploadLog(const char* reason) {
+  JsonDocument doc;
+  JsonObject l = doc["log"].to<JsonObject>();
+  l["ts"][".sv"] = "timestamp";
+  l["reason"] = reason;
+  l["wakes"] = rtc.wakes;
+  l["reset"] = (int)esp_reset_reason();
+  l["fw"] = FW_VERSION;
+  l["level"] = logDebug() ? "debug" : "info";
+  l["text"] = logText();
+  String body;
+  serializeJson(doc, body);
+  bool ok = fb.patch(CAR_PATH, body);
+  LOG("[log] upload (%s) %s, %u bytes\n", reason, ok ? "ok" : "FAILED", body.length());
+  return ok;
+}
+
+static bool writeWifiScan() {
+  String nets = wifilink::scanJson();
+  JsonDocument doc;
+  JsonObject w = doc["wifiscan"].to<JsonObject>();
+  w["ts"][".sv"] = "timestamp";
+  w["nets"] = serialized(nets);
+  String body;
+  serializeJson(doc, body);
+  return fb.patch(CAR_PATH, body);
+}
+
+static void writeOtaStatus() {
+  JsonDocument doc;
+  JsonObject o = doc["otaStatus"].to<JsonObject>();
+  o["ts"][".sv"] = "timestamp";
+  o["state"] = ota::state();
+  o["fw"] = FW_VERSION;
+  o["slot"] = ota::slot();
+  String body;
+  serializeJson(doc, body);
+  if (fb.patch(CAR_PATH, body)) ota::clearDirty();
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+
+static String runCommand(JsonDocument& cmd) {
+  String action = cmd["action"] | "";
+  uint32_t now = nowEpoch();
+  if (action == "ping") return "pong";
+  if (action == "interval") {
+    uint32_t v = cmd["value"] | 0;
+    if (v < MIN_PARKED_INTERVAL_S || v > MAX_PARKED_INTERVAL_S) return "refused: out of range";
+    parkedIntervalS = v;
+    prefs.putUInt("pinterval", v);
+    return String("parked interval=") + v + "s";
+  }
+  if (action == "mode") {
+    String v = cmd["value"] | "";
+    if (v == "auto") override_ = Override::Auto;
+    else if (v == "driving") override_ = Override::Driving;
+    else if (v == "parked") override_ = Override::Parked;
+    else return "refused: use auto, driving or parked";
+    prefs.putUChar("override", (uint8_t)override_);
+    return "mode=" + v;
+  }
+  if (action == "locate") {
+    rtc.fixRequested = true;
+    return "fix requested";
+  }
+  if (action == "hotalert") {
+    float v = cmd["value"] | -1.0f;
+    if (v != 0 && (v < 30 || v > 80)) return "refused: use 30-80 C, or 0 for off";
+    hotAlertC = v;
+    prefs.putFloat("hotalert", v);
+    rtc.trip.cabinHot = false;  // re-arm with the new threshold
+    return v ? "cabin heat alert at " + String(v, 0) + " C" : String("cabin heat alert off");
+  }
+  if (action == "diag") {
+    diagPending = true;
+    return "diagnostics coming";
+  }
+  if (action == "reboot") {
+    rebootPending = true;
+    return "rebooting";
+  }
+  if (action == "log") {
+    logPending = true;
+    logReason = "request";
+    return "log coming";
+  }
+  if (action == "loglevel") {
+    String v = cmd["value"] | "";
+    if (v != "info" && v != "debug") return "refused: use info or debug";
+    logSetDebug(v == "debug");
+    return "log level " + v + (v == "debug" ? " (until power loss)" : "");
+  }
+  if (action == "wifiscan") {
+    wifiScanPending = true;
+    return "scanning";
+  }
+  if (action == "ota") {
+    String v = cmd["value"] | "";
+    return ota::request(v, cmd["cell"] | false);
+  }
+#ifdef DEBUG_COMMANDS
+  if (action == "crash") {
+    LOG("[cmd] crashing on purpose\n");
+    Serial.flush();
+    abort();
+  }
+#endif
+  if (action == "fakebatt") {
+    int v = cmd["value"] | -1;
+    if (v == 0) {
+      rtc.fakeBattUntil = 0;
+      return "fake battery cleared";
+    }
+    if (v < 3000 || v > 4300) return "refused: use 3000-4300 mV, or 0 to clear";
+    if (!now) return "refused: clock not set";
+    rtc.fakeBattMv = v;
+    rtc.fakeBattUntil = now + FAKE_TTL_S;
+    return "fake battery " + String(v) + " mV for 60 min";
+  }
+  if (action == "fakeboard") {
+    float v = cmd["value"] | -1.0f;
+    if (v == 0) {
+      rtc.fakeBoardUntil = 0;
+      return "fake board temp cleared";
+    }
+    if (v < 20 || v > 100) return "refused: use 20-100 C, or 0 to clear";
+    if (!now) return "refused: clock not set";
+    rtc.fakeBoardC = v;
+    rtc.fakeBoardUntil = now + FAKE_TTL_S;
+    return "fake board " + String(v, 0) + " C for 60 min";
+  }
+  if (action == "fakemove") {
+    if (!now) return "refused: clock not set";
+    rtc.trip.movedUntilEpoch = now + MOVED_TRACK_S;
+    return "moved for 10 min (no alert)";
+  }
+  if (action == "resetdata") {
+    memset(&rtc.counters, 0, sizeof(rtc.counters));
+    rtc.counters.sinceEpoch = now;
+    tls.bytesSent = tls.bytesRecv = tls.opens = 0;
+    streamTls.bytesSent = streamTls.bytesRecv = streamTls.opens = 0;
+    saveCounters(true);
+    return "data counter reset";
+  }
+  if (action == "lock" || action == "unlock") return "refused: signed commands arrive in Phase 4";
+  return "refused: unknown action";
+}
+
+static bool handleCommandJson(const String& json) {
+  if (json.isEmpty() || json == "null") return true;
+  JsonDocument cmd;
+  if (deserializeJson(cmd, json)) return true;
+  uint64_t seq = cmd["seq"] | (uint64_t)0;
+  if (seq <= prefs.getULong64("cmdseq", 0)) return true;
+
+  // Record the sequence number before acting, so a crash can never replay a command.
+  prefs.putULong64("cmdseq", seq);
+  String result = runCommand(cmd);
+  LOG("[cmd] seq %llu %s -> %s\n", seq, (const char*)(cmd["action"] | "?"), result.c_str());
+
+  JsonDocument ack;
+  JsonObject a = ack["ack"].to<JsonObject>();
+  a["seq"] = seq;
+  a["action"] = cmd["action"] | "";
+  a["result"] = result;
+  a["via"] = stream.healthy() ? "stream" : "poll";
+  a["ts"][".sv"] = "timestamp";
+  String body;
+  serializeJson(ack, body);
+  bool ok = fb.patch(CAR_PATH, body);
+
+  if (diagPending) {
+    diagPending = false;
+    writeDiag();
+  }
+  if (logPending) {
+    logPending = false;
+    uploadLog(logReason);
+  }
+  if (wifiScanPending) {
+    wifiScanPending = false;
+    writeWifiScan();
+  }
+  if (rebootPending) {
+    LOG("[cmd] rebooting\n");
+    saveTrip();
+    saveCounters(true);
+    stream.close();
+    tls.close();
+    Serial.flush();
+    delay(200);
+    ESP.restart();
+  }
+  return ok;
+}
+
+static bool pollCommand() {
+  String json;
+  return fb.get(CAR_PATH + "/cmd", json) && handleCommandJson(json);
+}
+
+// ---------------------------------------------------------------------------
+// Reporting
+
+// Cabin heat alert (A3): one per hot spell, re-armed when the cabin is HOT_ALERT_HYST_C cooler.
+static void checkCabinHeat(float c) {
+  if (hotAlertC <= 0) return;
+  if (!rtc.trip.cabinHot && c >= hotAlertC) {
+    addAlert("hot", c);
+    rtc.trip.cabinHot = true;
+  } else if (rtc.trip.cabinHot && c < hotAlertC - HOT_ALERT_HYST_C) {
+    rtc.trip.cabinHot = false;
+  }
+}
+
+static bool report(bool pollCmd) {
+  led(0, 0, 40);
+  readGnss();
+  NetInfo net;
+  if (!onWifi && modemReady && !rtc.modemRadioOff) net = modem.netInfo();
+  uint32_t now = nowEpoch();
+  if (fixMs && now) {  // date a fix that was taken before the clock was set
+    rtc.lastFixEpoch = now - (millis() - fixMs) / 1000;
+    fixMs = 0;
+  }
+  if (isAwakeMode(mode)) updateHeat(true);
+  if (now && !rtc.counters.sinceEpoch) rtc.counters.sinceEpoch = now;
+
+  int mv;
+  float pct, cabinC, rh;
+  bool hasBatt = readBattery(mv, pct);
+  bool hasCabin = sensors.readCabin(cabinC, rh);
+  if (hasCabin) checkCabinHeat(cabinC);
+
+  JsonDocument doc;
+  JsonObject s = doc["status"].to<JsonObject>();
+  s["ts"][".sv"] = "timestamp";
+  s["mode"] = modeName(mode);
+  s["override"] = overrideName(override_);
+  s["ign"] = ignitionOn();
+  s["intervalS"] = intervalFor(mode);
+  s["parkedIntervalS"] = parkedIntervalS;
+  if (rtc.lastFixEpoch) {
+    s["lat"] = serialized(String(rtc.lat, 6));
+    s["lon"] = serialized(String(rtc.lon, 6));
+    s["hdop"] = rtc.hdop;
+    s["sats"] = rtc.sats;
+    s["speedKmh"] = serialized(String(rtc.speedKmh, 1));
+    if (now && rtc.lastFixEpoch > 1) s["fixAgeS"] = now - rtc.lastFixEpoch;
+    if (rtc.trip.anchorSet) s["moveM"] = (int)rtc.moveM;
+  }
+  if (hasBatt) {
+    s["battMv"] = mv;
+    s["battPct"] = serialized(String(pct, 0));
+  }
+  if (hasCabin) {
+    s["cabinC"] = serialized(String(cabinC, 1));
+    if (!isnan(rh)) s["rh"] = serialized(String(rh, 0));
+  }
+  s["hotAlertC"] = hotAlertC;
+  s["boardC"] = serialized(String(boardC(isAwakeMode(mode)), 1));
+  s["heat"] = heatName((Heat)rtc.heat);
+  s["motionSensor"] = sensors.hasMotion();
+  s["cabinSensor"] = sensors.cabinSensor();
+  s["net"] = onWifi ? "wifi" : "cell";
+  s["modemRadio"] = rtc.modemRadioOff ? "off" : "on";
+  if (onWifi) {
+    s["wifiSsid"] = wifilink::ssid();
+    s["wifiRssi"] = wifilink::rssi();
+  } else {
+    s["csq"] = net.csq;
+    s["rsrp"] = net.rsrp;
+    s["plmn"] = net.plmn;
+    s["band"] = net.band;
+  }
+  s["stream"] = stream.healthy();
+  s["dataKB"] = dataBytesEstimate() / 1024;
+  s["wifiKB"] = wifiBytes() / 1024;
+  s["fwSlot"] = ota::slot();
+  s["otaState"] = ota::state();
+  s["logLevel"] = logDebug() ? "debug" : "info";
+  if (rtc.counters.sinceEpoch) s["dataSince"] = rtc.counters.sinceEpoch;
+  s["tlsOpens"] = rtc.counters.opens + tls.opens + streamTls.opens;
+  s["wakes"] = rtc.wakes;
+  s["awakeS"] = millis() / 1000;
+  s["fw"] = FW_VERSION;
+  s["reset"] = (int)esp_reset_reason();
+  if (fakeBattActive() || fakeBoardActive()) {
+    JsonObject f = s["fake"].to<JsonObject>();
+    if (fakeBattActive()) f["battMv"] = rtc.fakeBattMv;
+    if (fakeBoardActive()) f["boardC"] = rtc.fakeBoardC;
+    f["until"] = max(fakeBattActive() ? rtc.fakeBattUntil : 0, fakeBoardActive() ? rtc.fakeBoardUntil : 0);
+  } else {
+    s["fake"] = nullptr;  // PATCH with null deletes the key
+  }
+
+  if (now) {
+    // Always log battery/temperature; position only once we've had a fix since boot (at home
+    // after a reboot there may be none, and the page skips entries without lat/lon).
+    JsonObject h = doc["history/" + String(now)].to<JsonObject>();
+    if (rtc.lastFixEpoch) {
+      h["lat"] = serialized(String(rtc.lat, 6));
+      h["lon"] = serialized(String(rtc.lon, 6));
+    }
+    h["mode"] = modeName(mode);
+    if (hasCabin) h["cabinC"] = serialized(String(cabinC, 1));
+    if (hasBatt) h["battMv"] = mv;
+  }
+  if (now) {
+    for (int i = 0; i < alertCount; i++) {
+      // Several alerts in one report: "<epoch>", "<epoch>_1", ... (the page uses parseInt).
+      JsonObject a = doc["alerts/" + String(now) + (i ? "_" + String(i) : "")].to<JsonObject>();
+      a["type"] = alerts[i].type;
+      if (!isnan(alerts[i].value)) a["c"] = serialized(String(alerts[i].value, 1));
+      if (rtc.lastFixEpoch) {
+        a["lat"] = serialized(String(rtc.lat, 6));
+        a["lon"] = serialized(String(rtc.lon, 6));
+      }
+    }
+  }
+
+  String body;
+  serializeJson(doc, body);
+  bool ok = fb.patch(CAR_PATH, body);
+  if (ok && now) alertCount = 0;
+  if (ok) {
+    checkRestoredAge();
+    saveTrip();
+  }
+  if (ok && pollCmd) ok = pollCommand();
+  if (ok) {
+    ota::confirm();  // a new image is good once it has reported (no-op otherwise)
+    if (ota::statusDirty()) writeOtaStatus();
+    if (logPending) {  // e.g. after a crash
+      logPending = false;
+      uploadLog(logReason);
+    }
+  }
+  LOG("[report] %s %s via %s fix=%d csq=%d heat=%s cell~%luKB wifi~%luKB\n", modeName(mode),
+      ok ? "ok" : "FAILED", onWifi ? "wifi" : "cell", rtc.lastFixEpoch > 0, net.csq,
+      heatName((Heat)rtc.heat), dataBytesEstimate() / 1024, wifiBytes() / 1024);
+  led(ok ? 0 : 40, ok ? 20 : 0, 0);
+  return ok;
+}
+
+// ---------------------------------------------------------------------------
+// Sleep
+
+[[noreturn]] static void goToSleep(uint32_t seconds, bool radioOff = false) {
+  stream.close();
+  tls.close();
+  wifiHttps.close();
+  wifilink::off();
+  setGnss(false);
+  // gnssOn is RAM-only, so after a wake it reads false even if the receiver was left on. Always
+  // switch it off explicitly; it would otherwise run (~30 mA) through the whole sleep.
+  if (modemReady) modem.gnssPower(false);
+  saveTrip();
+  saveCounters();
+  rtc.counters.bytes += tls.bytesSent + tls.bytesRecv + streamTls.bytesSent + streamTls.bytesRecv;
+  rtc.counters.opens += tls.opens + streamTls.opens;
+  rtc.counters.wifiBytes += wifiHttps.bytesSent + wifiHttps.bytesRecv;
+  rtc.lastMode = (uint8_t)mode;
+  bool shutdown = mode == Mode::Shutdown;
+
+  if (modemReady) {
+    if ((shutdown || radioOff) && !rtc.modemRadioOff) {
+      at.cmd("AT+CFUN=0", nullptr, 10000);  // radio off
+      rtc.modemRadioOff = true;
+    }
+    at.cmd("AT+CSCLK=1");  // modem may sleep while DTR is high (stays registered)
+  }
+  digitalWrite(PIN_MODEM_DTR, HIGH);
+  gpio_hold_en((gpio_num_t)PIN_MODEM_DTR);
+  gpio_deep_sleep_hold_en();
+
+  uint64_t mask = 0;
+  // Wake on ignition, but not if it's already on (that would wake us straight away).
+  if ((override_ != Override::Parked || shutdown) && !ignitionOn()) mask |= 1ULL << PIN_IGN_SENSE;
+  if (sensors.hasMotion() && !shutdown && !radioOff) {
+    sensors.armMotion(MOTION_THRESHOLD_MG);
+    mask |= 1ULL << PIN_MOTION_INT;
+  }
+  for (int pin : {PIN_IGN_SENSE, PIN_MOTION_INT}) {
+    if (mask & (1ULL << pin)) {
+      rtc_gpio_pullup_en((gpio_num_t)pin);
+      rtc_gpio_pulldown_dis((gpio_num_t)pin);
+    }
+  }
+  // Shutdown also wakes on a timer: every few hours to see if the cell recovered (solar/USB; no
+  // network unless it did), or when a fake battery value expires, so a test can't strand it.
+  if (shutdown) seconds = fakeBattActive() ? max<uint32_t>(rtc.fakeBattUntil - nowEpoch() + 5, 60) : SHUTDOWN_RECHECK_S;
+  seconds = max<uint32_t>(seconds, 10);
+  const bool timer = true;
+  // Internal pull-ups on wake pins only work in deep sleep if the RTC peripheral domain stays
+  // powered; without this the ignition pin floats and wakes us immediately.
+  esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON);
+  if (mask) esp_sleep_enable_ext1_wakeup(mask, ESP_EXT1_WAKEUP_ANY_LOW);
+  if (timer) esp_sleep_enable_timer_wakeup((uint64_t)seconds * 1000000ULL);
+
+  LOG("[sleep] %s%s, %s, awake %lus\n", modeName(mode), radioOff ? " (radio off)" : "",
+                timer ? (String(seconds) + "s").c_str() : "until ignition", millis() / 1000);
+  Serial.flush();
+  // A1: show the result briefly, then dark for the whole sleep.
+  delay(LED_FLASH_MS);
+  led(0, 0, 0);
+  esp_deep_sleep_start();
+}
+
+static uint32_t sleepFor(uint32_t intervalS) {
+  uint32_t awake = millis() / 1000;
+  return intervalS > awake + 10 ? intervalS - awake : 10;
+}
+
+// A4 critical heat: report once, then radio off for an hour.
+static void sleepIfCritical() {
+  if ((Heat)rtc.heat != Heat::Critical) return;
+  LOG("[heat] critical: radio off for an hour\n");
+  goToSleep(CRIT_SLEEP_S, true);
+}
+
+// A9: download/install a requested update if the link allows it; reboots when installed.
+static void runOta() {
+  if (!ota::wanted()) return;
+  if (!onWifi && !ota::allowCell()) {
+    LOG("[ota] waiting for Wi-Fi\n");
+    return;
+  }
+  ota::run(fb, 240000);
+  writeOtaStatus();
+  if (ota::rebootNeeded()) {
+    saveTrip(true);
+    saveCounters(true);
+    stream.close();
+    tls.close();
+    wifiHttps.close();
+    LOG("[ota] rebooting into the new firmware\n");
+    Serial.flush();
+    delay(300);
+    ESP.restart();
+  }
+}
+
+// A9: a freshly installed image must report successfully before any reboot (deep sleep
+// included), or the bootloader rolls it back. Stay awake up to 10 minutes trying.
+static void verifyNewFirmware() {
+  LOG("[ota] new firmware %s: confirming with a report\n", FW_VERSION);
+  uint32_t t0 = millis();
+  while (millis() - t0 < 600000) {
+    esp_task_wdt_reset();
+    if (ensureParkedLink() && report(true) && !ota::pendingVerify()) return;
+    delay(20000);
+  }
+  ota::rollback("no successful report within 10 min");
+}
+
+// One check-in for the sleeping modes, then back to sleep (or on into an awake mode if a command
+// changed things).
+static void parkedCheckIn() {
+  if (mode == Mode::Shutdown) addAlert("shutdown");
+  if (mode == Mode::LowBatt && !rtc.lowBattAlerted) addAlert("lowbatt");
+  if (mode != Mode::LowBatt && mode != Mode::Shutdown) rtc.lowBattAlerted = false;
+
+  if (!ensureParkedLink()) {
+    if (rtc.failStreak < 255) rtc.failStreak++;
+    goToSleep(min(intervalFor(mode) ? intervalFor(mode) : CRIT_SLEEP_S, FAILED_CHECKIN_RETRY_S));
+  }
+  fb.ensureToken();  // after a power-on this also sets the clock
+  checkRestoredAge();
+
+  // A7: at home on Wi-Fi the car hasn't moved, so skip the GPS fix. If home Wi-Fi was there last
+  // time and isn't now (no ignition), check with GPS; with no fix twice in a row, call it moved.
+  bool home = onWifi && wifilink::onHome();
+  bool homeMissing = false;
+  if (wifilink::configured()) {
+    if (home) {
+      wifilink::setLastWasHome(true);
+      wifilink::setHomeMisses(0);
+    } else if (wifilink::lastWasHome() && !ignitionOn() && override_ == Override::Auto) {
+      homeMissing = true;
+    }
+  }
+  bool hot = (Heat)rtc.heat != Heat::Ok;
+  bool needFix = (!sensors.hasMotion() && !hot && !home && mode != Mode::LowBatt && mode != Mode::Shutdown) ||
+                 homeMissing || (rtc.lastFixEpoch == 0 && !home);  // at home the saved anchor will do
+  bool gotFix = needFix && waitForFix(GNSS_FIX_TIMEOUT_S);
+  if (homeMissing) {
+    if (gotFix) {
+      wifilink::setHomeMisses(0);
+      if (decideMode() == Mode::Moved) wifilink::setLastWasHome(false);  // GPS confirmed a move
+    } else {
+      uint8_t misses = wifilink::homeMisses() + 1;
+      wifilink::setHomeMisses(misses);
+      LOG("[wifi] home network missing (%u) and no GPS fix\n", misses);
+      if (misses >= 2) {
+        uint32_t now = nowEpoch();
+        if (now) rtc.trip.movedUntilEpoch = now + MOVED_TRACK_S;
+        movedAlert("moved_wifi");
+        wifilink::setLastWasHome(false);
+        wifilink::setHomeMisses(0);
+      }
+    }
+  }
+  if (millis() / 1000 > PARKED_AWAKE_LIMIT_S) goToSleep(FAILED_CHECKIN_RETRY_S);
+  if (decideMode() == Mode::Moved) mode = Mode::Moved;  // GPS (or Wi-Fi) says the car moved
+
+  bool ok = report(true);
+  if (ok) {
+    if (rtc.failStreak >= 3) uploadLog("after failed check-ins");
+    rtc.failStreak = 0;
+    runOta();
+  } else if (rtc.failStreak < 255) {
+    rtc.failStreak++;
+  }
+  if (ok && mode == Mode::LowBatt) rtc.lowBattAlerted = true;
+  if (ok && rtc.fixRequested) {
+    rtc.fixRequested = false;
+    waitForFix(GNSS_FIX_TIMEOUT_S);
+    report(false);
+  }
+  // A command (e.g. fakeboard) may have changed the heat state: report it before acting on it.
+  Heat heatBefore = (Heat)rtc.heat;
+  updateHeat(false);
+  if (ok && (Heat)rtc.heat != heatBefore) report(false);
+  if (ok) sleepIfCritical();
+
+  expireFakes();
+  Mode next = decideMode();  // a command may have changed the mode
+  if (isAwakeMode(next)) {
+    mode = next;
+    setGnss(true);
+    lastReportMs = millis();
+    return;
+  }
+  mode = next;
+  goToSleep(ok ? sleepFor(intervalFor(next)) : FAILED_CHECKIN_RETRY_S);
+}
+
+// ---------------------------------------------------------------------------
+
+void setup() {
+  // Chip temperature first, before the modem and GNSS warm the board (A4).
+  wakeBoardC = temperatureRead();
+
+  // Release the DTR hold kept through deep sleep; LOW keeps the modem awake while we work.
+  pinMode(PIN_MODEM_DTR, OUTPUT);
+  digitalWrite(PIN_MODEM_DTR, LOW);
+  gpio_hold_dis((gpio_num_t)PIN_MODEM_DTR);
+  gpio_deep_sleep_hold_dis();
+
+  esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
+  uint64_t ext1 = cause == ESP_SLEEP_WAKEUP_EXT1 ? esp_sleep_get_ext1_wakeup_status() : 0;
+  for (int pin : {PIN_IGN_SENSE, PIN_MOTION_INT}) {
+    rtc_gpio_deinit((gpio_num_t)pin);
+    pinMode(pin, INPUT_PULLUP);
+  }
+
+  Serial.begin(115200);
+  esp_reset_reason_t resetReason = esp_reset_reason();
+  logBegin(rtc.magic == RTC_MAGIC ? rtc.wakes + 1 : 1, resetReason == ESP_RST_POWERON);
+#ifdef OTA_BAD_TEST
+  LOG("[ota] OTA_BAD_TEST build: crashing on purpose to test rollback\n");
+  abort();
+#endif
+  esp_task_wdt_init(WATCHDOG_TIMEOUT_S, true);
+  esp_task_wdt_add(nullptr);
+
+  prefs.begin("carremote", false);
+  override_ = (Override)prefs.getUChar("override", (uint8_t)Override::Auto);
+  parkedIntervalS = prefs.getUInt("pinterval", DEFAULT_PARKED_INTERVAL_S);
+  hotAlertC = prefs.getFloat("hotalert", HOT_ALERT_DEFAULT_C);
+
+  if (rtc.magic != RTC_MAGIC) {  // power-on: start fresh, then restore what flash kept
+    memset(&rtc, 0, sizeof(rtc));
+    rtc.magic = RTC_MAGIC;
+    rtc.lastMode = (uint8_t)Mode::Parked;
+    restoreFromFlash();
+  }
+  rtc.wakes++;
+  expireFakes();
+
+  // A8: after a crash, watchdog or brownout, send an alert and the log leading up to it.
+  if (resetReason == ESP_RST_PANIC || resetReason == ESP_RST_INT_WDT || resetReason == ESP_RST_TASK_WDT ||
+      resetReason == ESP_RST_WDT || resetReason == ESP_RST_BROWNOUT) {
+    LOG("[boot] previous run ended badly (reset reason %d)\n", (int)resetReason);
+    addAlert("crashed", (float)resetReason);
+    logPending = true;
+    logReason = "crash";
+  }
+  if (const char* a = ota::begin()) addAlert(a);
+
+  sensors.begin();
+
+  // Woken by a pin that isn't actually asserted: spurious (noise, floating input). Go straight
+  // back to sleep without touching the network, so a fault can't turn into a data-burning loop.
+  if (cause == ESP_SLEEP_WAKEUP_EXT1 && digitalRead(PIN_IGN_SENSE) == HIGH &&
+      !(sensors.hasMotion() && (ext1 & (1ULL << PIN_MOTION_INT)))) {
+    LOG("[wake] spurious pin wake; back to sleep\n");
+    mode = (Mode)rtc.lastMode;
+    goToSleep(intervalFor(mode) ? intervalFor(mode) : FAILED_CHECKIN_RETRY_S);
+  }
+
+  led(0, 0, 40);
+  if (ext1 & (1ULL << PIN_MOTION_INT)) {
+    sensors.motionLatched();
+    uint32_t now = nowEpoch();
+    if (now) rtc.trip.movedUntilEpoch = now + MOVED_TRACK_S;
+    movedAlert("moved");
+  }
+
+  const char* wakeName = cause == ESP_SLEEP_WAKEUP_TIMER  ? "timer"
+                         : cause == ESP_SLEEP_WAKEUP_EXT1 ? (ext1 & (1ULL << PIN_IGN_SENSE) ? "ignition" : "motion")
+                                                          : "power-on/reset";
+  updateHeat(false);
+  mode = decideMode();
+  LOG("\nCarRemoteESP %s, car '%s', wake #%lu (%s), mode %s, override %s, board %.1f C (%s)\n",
+                FW_VERSION, CAR_ID, rtc.wakes, wakeName, modeName(mode), overrideName(override_),
+                boardC(false), heatName((Heat)rtc.heat));
+
+  at.verbose = false;
+  modemReady = modem.begin(20000);
+  if (modemReady) {
+    // Power hunt: what the modem was doing while we slept (before we change anything).
+    wakeModemState = "cfun " + atText("AT+CFUN?", "+CFUN:") + ", gnss " + atText("AT+CGNSSPWR?", "+CGNSSPWR:") +
+                     ", csclk " + atText("AT+CSCLK?", "+CSCLK:");
+    LOG("[modem] at wake: %s\n", wakeModemState.c_str());
+  }
+  if (ota::pendingVerify()) verifyNewFirmware();  // returns only once confirmed
+  if (!modemReady) {
+    LOG("[modem] no response; is the 4G DIP switch on?\n");
+    led(40, 0, 0);
+    goToSleep(FAILED_CHECKIN_RETRY_S);
+  }
+
+  // Already reported the shutdown: stay off until ignition (or the fake value expires).
+  if (mode == Mode::Shutdown && (Mode)rtc.lastMode == Mode::Shutdown) goToSleep(0);
+
+  if (isAwakeMode(mode)) {
+    useCell();
+    setGnss(true);
+    ensureNetwork(180000);
+    return;  // continue in loop()
+  }
+  parkedCheckIn();
+}
+
+void loop() {
+  esp_task_wdt_reset();
+  uint32_t now = nowEpoch();
+  expireFakes();
+  if (onWifi) useCell();  // awake modes use cellular (and the command stream)
+
+  if (mode == Mode::Moved && digitalRead(PIN_MOTION_INT) == LOW && sensors.motionLatched() && now) {
+    rtc.trip.movedUntilEpoch = now + MOVED_TRACK_S;  // still moving: keep tracking
+  }
+
+  Mode next = decideMode();
+  if (isAwakeMode(mode) && !isAwakeMode(next)) {
+    rtc.trip.ignOffEpoch = now;  // ignition off, override cleared, or movement stopped: just parked
+    next = decideMode();
+  }
+  if (next != mode) {
+    LOG("[mode] %s -> %s\n", modeName(mode), modeName(next));
+    mode = next;
+    if (!wantStream()) stream.close();
+    if (!isAwakeMode(mode)) {
+      if (mode == Mode::Shutdown) addAlert("shutdown");
+      if (mode == Mode::LowBatt && !rtc.lowBattAlerted) addAlert("lowbatt");
+      // let the page see the new mode before sleeping
+      if (networkUp && report(true) && mode == Mode::LowBatt) rtc.lowBattAlerted = true;
+      goToSleep(intervalFor(mode));  // full interval: we just reported
+    }
+    lastReportMs = 0;
+  }
+
+  if (networkUp && wantStream()) {
+    String json;
+    if (stream.service(CAR_PATH + "/cmd", json)) {
+      if (json.length()) handleCommandJson(json);
+      else pollCommand();
+    }
+  } else if (stream.healthy()) {
+    stream.close();  // e.g. the board got hot while moved
+  }
+
+  if (lastReportMs == 0 || millis() - lastReportMs >= intervalFor(mode) * 1000UL) {
+    lastReportMs = millis();
+    bool ok = ensureNetwork(60000) && report(!wantStream() || !stream.healthy());
+    if (ok) {
+      consecutiveFailures = 0;
+      sleepIfCritical();
+      if (ota::wanted() && ota::allowCell()) runOta();
+    } else {
+      consecutiveFailures++;
+      if (consecutiveFailures >= RESTART_AFTER_FAILURES) {
+        LOG("[recover] too many failures, restarting\n");
+        saveTrip();
+        saveCounters(true);
+        ESP.restart();
+      }
+      if (consecutiveFailures % REATTACH_AFTER_FAILURES == 0) {
+        // A real reset: drop the data context and restart the modem's TLS service. Just
+        // re-checking registration wasn't enough after a network change (drive test 2026-11-13:
+        // attached with CSQ 15, but every CCHOPEN failed until the ignition went off).
+        LOG("[recover] resetting data connection and TLS service\n");
+        stream.close();
+        tls.reset();
+        streamTls.reset();
+        at.cmd("AT+CGACT=0,1", nullptr, 10000);
+        networkUp = false;
+      }
+      // Cellular keeps failing but a known Wi-Fi is in range (e.g. pulled up at home with the
+      // ignition still on): send this report over Wi-Fi. The next loop goes back to cellular.
+      if (consecutiveFailures >= 2 && wifilink::configured() && wifilink::connect(8000)) {
+        onWifi = true;
+        fb.setTransport(wifiHttps);
+        if (report(true)) {
+          LOG("[report] sent over Wi-Fi while cellular is failing\n");
+          consecutiveFailures = 0;
+        }
+      }
+      lastReportMs = millis() - intervalFor(mode) * 1000UL + 20000;  // retry in 20 s
+    }
+  }
+  at.poll(20);
+}

@@ -1,0 +1,332 @@
+import { initializeApp } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
+import {
+  getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged,
+} from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
+import {
+  getDatabase, ref, onValue, set, query, orderByKey, startAt, serverTimestamp, off,
+} from "https://www.gstatic.com/firebasejs/10.14.1/firebase-database.js";
+import { firebaseConfig, carId } from "./config.js";
+
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getDatabase(app);
+const $ = (id) => document.getElementById(id);
+const carPath = `cars/${carId}`;
+
+let status = null;
+let lastCmd = null;
+let lastAck = null;
+let listeners = [];
+
+// --- Map -------------------------------------------------------------------
+const map = L.map("map", { zoomControl: true }).setView([-25.3, 133.8], 4);
+L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+  maxZoom: 19,
+  attribution: "&copy; OpenStreetMap contributors",
+}).addTo(map);
+const marker = L.circleMarker([0, 0], { radius: 8, weight: 3, fillOpacity: 0.9 });
+const trail = L.polyline([], { weight: 3, opacity: 0.6 }).addTo(map);
+let centred = false;
+
+// --- Rendering ---------------------------------------------------------------
+function ago(ms) {
+  const s = Math.max(0, Math.round((Date.now() - ms) / 1000));
+  if (s < 90) return `${s} s ago`;
+  if (s < 5400) return `${Math.round(s / 60)} min ago`;
+  if (s < 172800) return `${Math.round(s / 3600)} h ago`;
+  return `${Math.round(s / 86400)} days ago`;
+}
+
+function setText(id, text, cls) {
+  const el = $(id);
+  el.textContent = text;
+  el.className = el.className.replace(/\b(ok|warn|bad)\b/g, "").trim();
+  if (cls) el.classList.add(cls);
+}
+
+const MODE_LABELS = {
+  driving: "Driving", moved: "Moved!", parked_recent: "Just parked", parked: "Parked",
+  low_batt: "Low battery", shutdown: "Shut down",
+};
+
+function renderLastSeen() {
+  if (!status?.ts) return;
+  const ageS = (Date.now() - status.ts) / 1000;
+  const interval = status.intervalS || 600;
+  const cls = status.mode === "shutdown" ? "bad"
+    : ageS < interval * 1.5 + 90 ? "ok" : ageS < interval * 3 + 90 ? "warn" : "bad";
+  setText("lastSeen", ago(status.ts), cls);
+  const next = status.ts + interval * 1000;
+  $("lastSeenSub").textContent = status.mode === "shutdown" ? "off until ignition"
+    : next > Date.now() ? `next check-in ~${Math.max(1, Math.round((next - Date.now()) / 60000))} min`
+    : "check-in due";
+}
+
+const HEAT_CLS = { hot: "warn", critical: "bad" };
+function boardText(s) {
+  if (s.boardC == null) return "";
+  const t = `board ${Number(s.boardC).toFixed(0)} °C`;
+  return s.heat && s.heat !== "ok" ? `${t} (${s.heat})` : t;
+}
+
+function renderStatus() {
+  const s = status;
+  if (!s) return;
+  renderLastSeen();
+  const m = s.mode || "–";
+  setText("mode", MODE_LABELS[m] || m, m === "moved" || m === "low_batt" || m === "shutdown" ? "warn" : null);
+  $("modeSub").textContent = [
+    s.override && s.override !== "auto" ? `forced ${s.override}` : "auto",
+    s.ign ? "ignition on" : "",
+    m === "driving" || m === "moved" ? (s.stream ? "live commands" : "no live link") : "",
+  ].filter(Boolean).join(" · ");
+  const fake = s.fake;
+  $("fakeBanner").hidden = !fake;
+  if (fake) {
+    const parts = [];
+    if (fake.battMv != null) parts.push(`battery ${fake.battMv} mV`);
+    if (fake.boardC != null) parts.push(`board ${fake.boardC} °C`);
+    $("fakeBanner").textContent = `TEST VALUES ACTIVE: ${parts.join(", ")}` +
+      (fake.until ? ` (until ${new Date(fake.until * 1000).toLocaleTimeString()})` : "");
+  }
+  if (s.hotAlertC != null && document.activeElement !== $("hotAlert")) $("hotAlert").value = s.hotAlertC;
+  if (s.cabinC != null) {
+    $("tempLabel").textContent = "Cabin";
+    const c = Number(s.cabinC);
+    setText("temp", `${c.toFixed(0)} °C`, c >= 50 ? "bad" : c >= 40 ? "warn" : null);
+    $("tempSub").textContent = [s.rh != null ? `${s.rh} % RH` : "", boardText(s)].filter(Boolean).join(" · ");
+  } else {
+    $("tempLabel").textContent = "Board temp";
+    setText("temp", s.boardC != null ? `${Number(s.boardC).toFixed(0)} °C` : "–", HEAT_CLS[s.heat]);
+    $("tempSub").textContent = "no cabin sensor fitted" + (s.heat && s.heat !== "ok" ? ` · board ${s.heat}` : "");
+  }
+  if (s.battMv != null) {
+    const v = s.battMv / 1000;
+    setText("batt", `${v.toFixed(2)} V`, v > 3.7 ? "ok" : v > 3.5 ? "warn" : "bad");
+    $("battSub").textContent = s.battPct != null ? `${Math.round(s.battPct)} %` : "";
+  }
+  if (s.net === "wifi") {
+    const r = s.wifiRssi ?? -100;
+    setText("signal", "Wi-Fi", r >= -70 ? "ok" : r >= -80 ? "warn" : "bad");
+    $("signalSub").textContent = [s.wifiSsid, `${r} dBm`, `modem radio ${s.modemRadio || "?"}`].filter(Boolean).join(" · ");
+  } else {
+    const csq = s.csq ?? 99;
+    setText("signal", csq === 99 ? "none" : `${csq}/31`, csq >= 15 && csq !== 99 ? "ok" : csq >= 8 && csq !== 99 ? "warn" : "bad");
+    $("signalSub").textContent = [s.plmn, (s.band || "").replace("EUTRAN-", ""), s.rsrp ? `${s.rsrp} dBm` : ""].filter(Boolean).join(" · ");
+  }
+  if (s.lat != null) {
+    const fresh = (s.fixAgeS ?? 9999) < 600;
+    setText("gps", fresh ? "fix" : "stale", fresh ? "ok" : "warn");
+    $("gpsSub").textContent = `${s.sats ?? "?"} sats · HDOP ${s.hdop ?? "?"} · fix ${s.fixAgeS ?? "?"} s old`;
+    const ll = [s.lat, s.lon];
+    marker.setLatLng(ll).addTo(map);
+    if (!centred) { map.setView(ll, 15); centred = true; }
+  } else {
+    setText("gps", "no fix", "warn");
+  }
+  if (s.dataKB != null) {
+    $("data").textContent = s.dataKB >= 1024 ? `${(s.dataKB / 1024).toFixed(1)} MB` : `${s.dataKB} KB`;
+  }
+  $("dataSub").textContent = (s.wifiKB ? `+ ${s.wifiKB >= 1024 ? (s.wifiKB / 1024).toFixed(1) + " MB" : s.wifiKB + " KB"} on Wi-Fi · ` : "") +
+    (s.dataSince ? `since ${new Date(s.dataSince * 1000).toLocaleDateString()}` : "since power-on");
+  if (s.parkedIntervalS) $("interval").value = String(s.parkedIntervalS);
+  if (s.override) $("modeSel").value = s.override;
+  if (s.logLevel) $("logLevel").value = s.logLevel;
+  renderOta();
+}
+
+function renderCmd() {
+  if (!lastCmd) { $("cmdState").textContent = ""; return; }
+  if (lastAck && lastAck.seq === lastCmd.seq) {
+    $("cmdState").innerHTML = "";
+    const span = document.createElement("span");
+    span.className = lastAck.result.startsWith("refused") ? "warn" : "ok";
+    span.textContent = `“${lastCmd.action}” → ${lastAck.result}`;
+    const took = lastCmd.issuedAt && lastAck.ts ? `, took ${Math.max(0, Math.round((lastAck.ts - lastCmd.issuedAt) / 1000))} s` : "";
+    $("cmdState").append(span, document.createTextNode(` (${ago(lastAck.ts)}${took}${lastAck.via ? ` via ${lastAck.via}` : ""})`));
+  } else {
+    $("cmdState").textContent = (status?.mode === "driving" || status?.mode === "moved") && status?.stream
+      ? `“${lastCmd.action}” sent; waiting for the device…`
+      : `“${lastCmd.action}” queued; the device picks it up at its next check-in.`;
+  }
+}
+
+const ALERT_LABELS = {
+  moved: "Car moved while parked", moved_gps: "Car moved (GPS)", lowbatt: "Device battery low",
+  shutdown: "Device shut down (battery flat)", hot: "Cabin hot", board_hot: "Device overheating",
+  moved_wifi: "Car moved (home Wi-Fi lost)", crashed: "Device crashed and restarted",
+  ota_rolled_back: "Firmware update rolled back",
+};
+
+let otaManifest = null;
+let otaStatus = null;
+function renderOta() {
+  const m = otaManifest;
+  const running = status?.fw;
+  $("otaInfo").textContent = m
+    ? `Published: ${m.version} (${Math.round(m.size / 1024)} KB${m.notes ? `, ${m.notes}` : ""}). Running: ${running || "?"}${status?.fwSlot ? ` in ${status.fwSlot}` : ""}.`
+    : `Nothing published. Running: ${running || "?"}. Publish with firmware/tools/ota_publish.py.`;
+  $("otaBtn").disabled = !m || m.version === running;
+  $("otaBtn").textContent = m && m.version !== running ? `Update to ${m.version}` : "Update firmware";
+  const st = otaStatus?.state || status?.otaState;
+  $("otaState").textContent = st && st !== "idle"
+    ? `Update: ${st}${otaStatus?.ts ? ` (${ago(otaStatus.ts)})` : ""}` : "";
+}
+
+function renderAlerts(items) {
+  const ul = $("alerts");
+  ul.replaceChildren();
+  if (!items.length) {
+    const li = document.createElement("li");
+    li.className = "muted";
+    li.textContent = "None in the last 7 days.";
+    ul.append(li);
+    return;
+  }
+  for (const [key, a] of items.reverse()) {
+    const li = document.createElement("li");
+    const RESETS = { 4: "panic", 5: "interrupt watchdog", 6: "task watchdog", 7: "watchdog", 9: "brownout" };
+    const detail = a.c == null ? ""
+      : a.type === "crashed" ? `: ${RESETS[Math.round(a.c)] || `reset ${a.c}`}`
+      : `: ${a.c} °C`;
+    const label = (ALERT_LABELS[a.type] || a.type) + detail;
+    li.textContent = `${label}, ${new Date(parseInt(key, 10) * 1000).toLocaleString()}`;
+    if (a.lat != null) {
+      const link = document.createElement("a");
+      link.href = `https://www.openstreetmap.org/?mlat=${a.lat}&mlon=${a.lon}#map=17/${a.lat}/${a.lon}`;
+      link.target = "_blank";
+      link.rel = "noopener";
+      link.textContent = " (map)";
+      li.append(link);
+    }
+    ul.append(li);
+  }
+}
+
+setInterval(renderLastSeen, 5000);
+
+// --- Data --------------------------------------------------------------------
+function listen(r, cb, onErr) {
+  onValue(r, cb, onErr);
+  listeners.push(r);
+}
+
+function startListening() {
+  const denied = () => {
+    $("app").hidden = true;
+    $("noAccess").hidden = false;
+  };
+  listen(ref(db, `${carPath}/status`), (snap) => {
+    $("noAccess").hidden = true;
+    if ($("app").hidden) {
+      $("app").hidden = false;
+      map.invalidateSize();  // the map was laid out while hidden
+    }
+    status = snap.val();
+    renderStatus();
+  }, denied);
+  listen(ref(db, `${carPath}/cmd`), (snap) => { lastCmd = snap.val(); renderCmd(); });
+  listen(ref(db, `${carPath}/ack`), (snap) => { lastAck = snap.val(); renderCmd(); });
+  listen(ref(db, `${carPath}/log`), (snap) => {
+    const l = snap.val();
+    $("logOut").hidden = !l;
+    $("logMeta").textContent = l?.ts ? `Log from ${new Date(l.ts).toLocaleString()} (${l.reason}, ${l.fw}, level ${l.level}):` : "";
+    if (l) {
+      $("logOut").textContent = l.text || "(empty)";
+      $("logOut").scrollTop = $("logOut").scrollHeight;
+    }
+  });
+  listen(ref(db, `${carPath}/wifiscan`), (snap) => {
+    const w = snap.val();
+    $("wifiOut").hidden = !w;
+    $("wifiMeta").textContent = w?.ts ? `Scan from ${new Date(w.ts).toLocaleString()}:` : "";
+    if (w) {
+      $("wifiOut").textContent = (w.nets || []).map((n) =>
+        `${String(n.rssi).padStart(4)} dBm  ch ${String(n.ch).padStart(2)}  ${n.known ? "★ " : "  "}${n.ssid}`).join("\n") || "(no networks)";
+    }
+  });
+  listen(ref(db, `${carPath}/otaStatus`), (snap) => { otaStatus = snap.val(); renderOta(); });
+  listen(ref(db, `ota/${carId}/manifest`), (snap) => { otaManifest = snap.val(); renderOta(); }, () => {});
+  listen(ref(db, `${carPath}/diag`), (snap) => {
+    const d = snap.val();
+    $("diagOut").hidden = !d;
+    $("diagMeta").textContent = d?.ts ? `Diagnostics from ${new Date(d.ts).toLocaleString()}:` : "";
+    if (d) $("diagOut").textContent = JSON.stringify(d, null, 2);
+  });
+
+  const since = String(Math.floor(Date.now() / 1000) - 24 * 3600);
+  listen(query(ref(db, `${carPath}/history`), orderByKey(), startAt(since)), (snap) => {
+    const pts = [];
+    snap.forEach((c) => {
+      const v = c.val();
+      if (v.lat != null) pts.push([v.lat, v.lon]);
+    });
+    trail.setLatLngs(pts);
+  });
+
+  const weekAgo = String(Math.floor(Date.now() / 1000) - 7 * 24 * 3600);
+  listen(query(ref(db, `${carPath}/alerts`), orderByKey(), startAt(weekAgo)), (snap) => {
+    const items = [];
+    snap.forEach((c) => { items.push([c.key, c.val()]); });
+    renderAlerts(items);
+  });
+}
+
+function stopListening() {
+  listeners.forEach((r) => off(r));
+  listeners = [];
+}
+
+async function sendCommand(action, extra = {}) {
+  const cmd = { seq: Date.now(), action, issuedAt: serverTimestamp(), ...extra };
+  try {
+    await set(ref(db, `${carPath}/cmd`), cmd);
+  } catch (e) {
+    $("cmdState").textContent = `Couldn't queue command: ${e.message}`;
+  }
+}
+
+$("ping").onclick = () => sendCommand("ping");
+$("locate").onclick = () => sendCommand("locate");
+$("setInterval").onclick = () => sendCommand("interval", { value: Number($("interval").value) });
+$("setMode").onclick = () => sendCommand("mode", { value: $("modeSel").value });
+$("setHotAlert").onclick = () => sendCommand("hotalert", { value: Number($("hotAlert").value) });
+$("diagBtn").onclick = () => sendCommand("diag");
+$("rebootBtn").onclick = () => confirm("Reboot the device at its next check-in?") && sendCommand("reboot");
+$("fakeMoveBtn").onclick = () => sendCommand("fakemove");
+$("resetDataBtn").onclick = () => confirm("Reset the data-used counter to zero?") && sendCommand("resetdata");
+$("setFakeBatt").onclick = () => sendCommand("fakebatt", { value: Number($("fakeBatt").value) });
+$("setFakeBoard").onclick = () => sendCommand("fakeboard", { value: Number($("fakeBoard").value) });
+$("logBtn").onclick = () => sendCommand("log");
+$("setLogLevel").onclick = () => sendCommand("loglevel", { value: $("logLevel").value });
+$("crashBtn").onclick = () => confirm("Crash the device on purpose (test build only)?") && sendCommand("crash");
+$("wifiScanBtn").onclick = () => sendCommand("wifiscan");
+$("otaBtn").onclick = () => {
+  const m = otaManifest;
+  if (!m) return;
+  const cell = $("otaCell").checked;
+  const cost = Math.round(m.size * 4 / 3 / 1024) + 20;
+  const msg = cell
+    ? `Update to ${m.version}? If the device isn't on Wi-Fi this uses about ${cost} KB of mobile data.`
+    : `Update to ${m.version}? The device installs it at its next check-in on Wi-Fi.`;
+  if (confirm(msg)) sendCommand("ota", { value: m.version, cell });
+};
+
+// --- Auth --------------------------------------------------------------------
+$("signIn").onclick = () => signInWithPopup(auth, new GoogleAuthProvider()).catch((e) => alert(e.message));
+$("signOut").onclick = () => signOut(auth);
+document.querySelectorAll(".carId").forEach((el) => (el.textContent = carId));
+$("carName").textContent = carId;
+
+onAuthStateChanged(auth, (user) => {
+  stopListening();
+  $("signedOut").hidden = !!user;
+  $("signOut").hidden = !user;
+  $("who").textContent = user ? user.email : "";
+  $("app").hidden = true;
+  $("noAccess").hidden = true;
+  if (user) {
+    $("myUid").textContent = user.uid;
+    startListening();
+  }
+});

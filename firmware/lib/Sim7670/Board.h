@@ -1,0 +1,27 @@
+#pragma once
+#include <stdint.h>
+
+// Waveshare ESP32-S3-SIM7670G-4G pin map (board V2).
+// Source: docs.waveshare.com/ESP32-S3-SIM7670G-4G, verified on the bench in Phase 0.
+// The modem is powered by the "4G" DIP switch on the back; there is no PWRKEY GPIO.
+
+constexpr int PIN_MODEM_RX = 17;   // ESP32 receives here (modem TXD)
+constexpr int PIN_MODEM_TX = 18;   // ESP32 transmits here (modem RXD)
+constexpr uint32_t MODEM_BAUD = 115200;
+constexpr int PIN_MODEM_DTR = 45;  // strapping pin; only driven after boot. LOW = keep modem awake.
+constexpr int PIN_MODEM_RI = 40;   // ring indicator, pulses low on URC
+
+constexpr int PIN_RGB_LED = 38;  // WS2812B
+
+// MAX17048 fuel gauge (I2C 0x36). Pins differ between board revisions.
+constexpr int PIN_GAUGE_SDA_V2 = 15, PIN_GAUGE_SCL_V2 = 16;
+constexpr int PIN_GAUGE_SDA_V1 = 3, PIN_GAUGE_SCL_V1 = 2;
+constexpr uint8_t GAUGE_ADDR = 0x36;
+
+// Project wiring (DESIGN.md 2.1). Both are RTC GPIOs so they can wake the ESP32 from deep sleep.
+// SHT40 and LIS2DH12 share the gauge's I2C bus on GPIO15/16.
+constexpr int PIN_MOTION_INT = 7;  // LIS2DH12 INT1, configured active-low
+constexpr int PIN_IGN_SENSE = 8;   // PC817 collector to GPIO, emitter to GND: LOW = ignition on
+
+// TF card (SDMMC 1-bit), unused: CLK 5, CMD 4, D0 6, CD 46.
+// Camera pins (unused in this project): 7-16, 39, 41, 42, 46 (V2).

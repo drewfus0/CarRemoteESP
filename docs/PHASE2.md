@@ -1,0 +1,89 @@
+# Phase 2: power modes, sleep, sensors
+
+Goal: the device lives on its 18650 while parked, checking in every 10 minutes from deep sleep. It wakes immediately on ignition or motion, and while driving it gets commands within seconds over a live stream.
+
+**Done when:** measured PARKED average current is recorded below, and a 7-day bench run on the 18650 behaves as the budget predicts.
+
+## What's new in the firmware (`pio run -e app`, version `phase2-0.2`)
+
+| Mode | When | Behaviour | Commands arrive |
+|---|---|---|---|
+| **driving** | ignition on (GPIO8 low), or forced | awake, GNSS on, report every 60 s, live command stream | within seconds |
+| **moved** | parked and the accelerometer fires, **or** a parked GPS fix is >150 m from where the car parked | awake, GNSS on, report every 60 s for 10 min (extended while motion continues), "Car moved" alert | next report (≤60 s) |
+| **parked_recent** | first 30 min after ignition off | deep sleep, check in every 5 min | next check-in |
+| **parked** | otherwise | deep sleep, check in every 10 min (set from the page). GNSS only if no accelerometer is fitted | next check-in |
+| **low_batt** | cell < 3.55 V | deep sleep, check in hourly, "battery low" alert | next check-in |
+| **shutdown** | cell < 3.35 V | radio off, wake only on ignition, "shut down" alert | — |
+
+Battery thresholds have 100 mV hysteresis so the device doesn't flap between modes.
+
+- **Deep sleep:** the ESP32 sleeps. The modem can't be switched off by GPIO on this board (the 4G DIP switch powers it), so it's put into its own sleep with `AT+CSCLK=1` + DTR high and stays registered on the network. DTR is held high through deep sleep with `gpio_hold`.
+- **Kept through sleep (RTC memory):** login token, clock, last GNSS fix, data counters, mode history. The Firebase token survives, so a check-in needs no sign-in, just one TLS handshake plus two requests (~8–9 KB).
+- **Command stream (driving):** Firebase REST streaming on the modem's second TLS session. Firebase sends a keep-alive every ~30 s, which also stops the network closing the connection. Requests (status, acks) use the first session.
+- **GPS movement detection (0.2):** works without the accelerometer. The first good fix after driving (≥4 sats, HDOP ≤4) is the parked "anchor". Each parked check-in takes a fix; if it's more than **150 m** from the anchor, or shows >20 km/h with HDOP ≤2, the device switches to **moved** (60 s tracking, "Car moved (GPS)" alert) and re-anchors. Continued movement keeps extending moved; when it stops, the device drops to parked_recent and the new spot becomes the anchor. At most one alert per trip (none within 30 min of the last moved period). Status shows `moveM` (distance from the anchor). **Limits:** detection only at the next check-in (up to the parked interval, 10 min), it costs a GNSS fix per check-in (~5–25 s awake), and a fix in a multi-storey car park can wander. The 4-sat/HDOP filter rejects most bad fixes, but if you get false alerts, raise `GPS_MOVE_M` in config.h.
+- **Sensors are optional and auto-detected** at each boot. Without the accelerometer the device takes a GNSS fix at every parked check-in (more power). Without the SHT40 the page shows board temperature.
+- **New commands from the page:** `locate` (fresh fix now / next check-in), `mode` auto/driving/parked (force a mode for bench testing), `interval` (parked check-in, 1–60 min).
+- **Data estimate** on the page now includes ~5 KB per TLS handshake and persists through sleep (resets on power loss).
+
+## Parts to buy
+| Part | Example | Notes |
+|---|---|---|
+| SHT40 or SHT45 breakout | Adafruit 4885, Pimoroni, generic "SHT40 module" | 3.3 V, I²C 0x44. Better accuracy, and has humidity |
+| *or* BMP280 / BME280 (GY-BMP280 "GY-BME/P 280") | already have one | 3.3 V only (no regulator on the 6-pin board). I²C 0x76 or 0x77. BMP280 = temp only (chip id 0x58), BME280 = temp + RH (0x60); the firmware detects which |
+| LIS2DH12 breakout | SparkFun/Pimoroni or generic "LIS2DH12 module" | 3.3 V, I²C 0x18 or 0x19. Must break out **INT1** |
+| PC817 optocoupler + 4.7 kΩ + 1N4148 | any | ignition sense |
+| Nordic **PPK2** | ~A$150 | for the current measurements below. A multimeter can't see the sleep/wake profile |
+| Dupont leads, small perfboard | | |
+
+## Wiring (V2 board, left header)
+```
+SHT40  VIN → 3V3    GND → GND    SDA → GPIO15    SCL → GPIO16
+GY-BMP280 VCC → 3V3  GND → GND  SCL → GPIO16  SDA → GPIO15  CSB → 3V3 (I²C mode)  SDO → GND (0x76) or leave open
+LIS2DH12 VCC → 3V3  GND → GND    SDA → GPIO15    SCL → GPIO16    INT1 → GPIO7
+Ignition:  ACC +12V ─[4.7 kΩ]─┬─► PC817 pin 1 (anode)
+                              └─ 1N4148 (cathode to anode side) protects the LED from reverse voltage
+           PC817 pin 2 (cathode) → car GND
+           PC817 pin 4 (collector) → GPIO8      PC817 pin 3 (emitter) → board GND
+```
+- GPIO15/16 is the same I²C bus as the board's battery gauge. The breakouts' pull-up resistors are fine in parallel.
+- Mount the accelerometer **rigidly** to the enclosure. Mount the SHT40 in the cabin on its lead (1–2 m of twisted pair is OK at 100 kHz), out of direct sun.
+- **Bench stand-in for ignition:** a jumper from GPIO8 to GND = ignition on. Remove it = ignition off.
+
+## Measuring power (do this with USB unplugged)
+USB powers the CH343 and the charger, so readings with USB connected are meaningless.
+1. Remove the 18650. Set the PPK2 to **Source meter, 3.8 V** and connect it to the battery holder terminals (watch polarity). Battery switch ON.
+2. Let the device run 30+ minutes in **parked** mode (interval 10 min). Record:
+   - Sleep floor (between check-ins): _____ mA
+   - Check-in: duration _____ s, charge _____ mAh
+   - Average over a full interval: _____ mA → _____ mAh/day
+3. Repeat with the accelerometer fitted and not fitted (GNSS per check-in), and once in driving mode.
+4. Put the numbers in DESIGN.md §3.3 and recompute days of parked runtime.
+
+**Things to look at while measuring:**
+- Whether the modem really sleeps: the floor should be a few mA, not 20+ mA. If not, try `AT+CSCLK=2`, or check that the board's USB DIP switch isn't keeping the modem's USB awake.
+- Whether the visited network grants PSM/eDRX (`AT+CPSMS?`, `AT+CEDRXRDP` in the bring-up console). Probably not on a roaming SIM.
+- The red network LED and blue power LED draw current. Note their contribution (desolder later if worthwhile).
+
+## Bench results: 2026-11-09 (USB-powered, no SHT40/LIS2DH12/ignition wiring yet)
+Driven through modes with admin writes to `/cars/crz/cmd`, serial log captured.
+
+| Test | Result |
+|---|---|
+| Parked check-in → deep sleep → timer wake, 60 s interval | ✅ 4 cycles. Awake **2–11 s** per check-in (GNSS fix 0–6 s, warm). |
+| Token survives deep sleep | ✅ No sign-in or refresh on timer wakes. |
+| Data per parked check-in | **~8 KB** (1 TLS handshake + PATCH + GET) → ~1.1 MB/day at 10 min ≈ **35 MB/month** |
+| `mode driving` from parked | ✅ Applied at the same check-in, stayed awake, stream opened 2 s later |
+| Ping while driving | ✅ Acked via stream ~7–8 s after the CLI write started (most of that is CLI latency), between reports |
+| Driving data | ~2 KB/min, **no TLS reconnects** (stream keep-alives hold the connection) |
+| `mode auto` → parked_recent → sleep → timer wake | ✅ |
+
+**Bugs found and fixed during the test**
+1. Immediate re-wake after every sleep: internal pull-ups on wake pins need `esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ON)`. Also added a guard: a pin wake with no pin actually asserted goes straight back to sleep without using the network.
+2. A "fix" with 0 satellites (the module's stored position) right after GNSS power-up was treated as fresh. Now rejected.
+3. After leaving driving, the sleep was shortened by the whole driving time. Now the full interval.
+
+**Not yet verified:** sleep current (needs PPK2, USB unplugged), motion wake and ignition wake (need the LIS2DH12 and the ignition input/jumper), SHT40 readings, low-battery modes (need a partly discharged cell), a 7-day battery run.
+
+## 2026-11-10: phase2-0.2
+- Added BMP280/BME280 cabin temperature (forced mode, sleeps at ~0.1 µA between readings). SHT40 is preferred if both are fitted. Status shows `cabinSensor`.
+- Added GPS movement detection (see above). Flashed and bench-checked: first fix set the anchor (34 sats, HDOP 0.9, `moveM` 0). Not yet tested by actually moving the car.

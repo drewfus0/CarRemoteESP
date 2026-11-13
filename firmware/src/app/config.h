@@ -1,0 +1,71 @@
+#pragma once
+
+#if __has_include("secrets.h")
+#include "secrets.h"
+#define SECRETS_CONFIGURED 1
+#else
+#warning "include/secrets.h not found: building with placeholder values from secrets.example.h"
+#include "secrets.example.h"
+#define SECRETS_CONFIGURED 0
+#endif
+
+#define FW_VERSION "phase2.5-0.7"
+
+// Operating modes (DESIGN.md 3.2)
+//   DRIVING        ignition on (or forced): awake, GNSS on, report every 60 s, commands via stream
+//   MOVED          parked, motion detected: awake, GNSS on, report every 60 s for 10 min
+//   PARKED_RECENT  first 30 min after ignition off: deep sleep, check in every 5 min
+//   PARKED         deep sleep, check in every `interval` (default 10 min), GNSS only if no motion
+//                  sensor is fitted
+//   LOW_BATT       cell below 3.55 V: deep sleep, check in hourly
+//   SHUTDOWN       cell below 3.35 V: radio off, wake only on ignition
+constexpr uint32_t DRIVING_REPORT_S = 60;
+constexpr uint32_t MOVED_REPORT_S = 60;
+constexpr uint32_t MOVED_TRACK_S = 600;
+constexpr uint32_t RECENT_WINDOW_S = 1800;
+constexpr uint32_t RECENT_INTERVAL_S = 300;
+constexpr uint32_t DEFAULT_PARKED_INTERVAL_S = 600;
+constexpr uint32_t MIN_PARKED_INTERVAL_S = 60;
+constexpr uint32_t MAX_PARKED_INTERVAL_S = 3600;
+constexpr uint32_t LOW_BATT_INTERVAL_S = 3600;
+constexpr int LOW_BATT_MV = 3550;
+constexpr int SHUTDOWN_MV = 3350;
+constexpr int BATT_HYSTERESIS_MV = 100;
+
+// GPS movement detection (works without the accelerometer, but only notices at the next
+// check-in). A fix further than GPS_MOVE_M from where the car was parked, or a confident speed
+// reading, counts as moved. Fixes with few satellites or poor HDOP are ignored: in car parks and
+// garages GPS can wander by 50-100 m.
+constexpr float GPS_MOVE_M = 150.0f;
+constexpr float GPS_MOVE_KMH = 20.0f;
+constexpr int GPS_MIN_SATS = 4;
+constexpr float GPS_MAX_HDOP = 4.0f;
+
+constexpr uint16_t MOTION_THRESHOLD_MG = 128;  // LIS2DH12 wake threshold; tune in the car
+constexpr uint32_t GNSS_FIX_TIMEOUT_S = 45;     // parked check-in: give up on a fix after this
+constexpr uint32_t PARKED_AWAKE_LIMIT_S = 150;  // parked check-in: never stay awake longer
+constexpr uint32_t FAILED_CHECKIN_RETRY_S = 120;
+
+// Phase 2.5
+constexpr uint32_t MOVED_ALERT_QUIET_S = 1800;    // at most one "moved" alert per 30 min
+constexpr float HOT_ALERT_DEFAULT_C = 50.0f;      // cabin heat alert (0 = off), set from the page
+constexpr float HOT_ALERT_HYST_C = 5.0f;          // re-arms once the cabin is this much cooler
+constexpr float BOARD_HOT_C = 60.0f;              // chip temp at wake: slow down
+constexpr float BOARD_HOT_CLEAR_C = 55.0f;
+constexpr float BOARD_CRIT_C = 70.0f;             // chip temp: radio off, sleep an hour
+constexpr float BOARD_CRIT_CLEAR_C = 65.0f;
+constexpr uint32_t HOT_MIN_INTERVAL_S = 1800;     // parked interval while hot
+constexpr uint32_t CRIT_SLEEP_S = 3600;
+constexpr uint32_t SHUTDOWN_RECHECK_S = 6 * 3600;  // shutdown: check the cell (no network) this often
+constexpr uint32_t FAKE_TTL_S = 3600;             // debug fake values expire after this
+constexpr uint32_t STATE_STALE_S = 7 * 86400;     // restored trip state older than this is dropped
+constexpr uint32_t COUNTER_SAVE_S = 3600;         // data counters saved to flash at most hourly
+constexpr uint32_t LED_FLASH_MS = 300;            // result flash before sleep
+
+// Rough TLS handshake cost (Google's certificate chain), for the data estimate.
+constexpr uint32_t TLS_HANDSHAKE_BYTES = 5000;
+
+// Recovery (awake modes)
+constexpr uint32_t REATTACH_AFTER_FAILURES = 3;
+constexpr uint32_t RESTART_AFTER_FAILURES = 10;
+constexpr uint32_t WATCHDOG_TIMEOUT_S = 300;
