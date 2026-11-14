@@ -9,7 +9,7 @@
 #define SECRETS_CONFIGURED 0
 #endif
 
-#define FW_VERSION "phase2.5-0.7"
+#define FW_VERSION "phase2.5-0.10"
 
 // Operating modes (DESIGN.md 3.2)
 //   DRIVING        ignition on (or forced): awake, GNSS on, report every 60 s, commands via stream
@@ -45,6 +45,8 @@ constexpr uint16_t MOTION_THRESHOLD_MG = 128;  // LIS2DH12 wake threshold; tune 
 constexpr uint32_t GNSS_FIX_TIMEOUT_S = 45;     // parked check-in: give up on a fix after this
 constexpr uint32_t PARKED_AWAKE_LIMIT_S = 150;  // parked check-in: never stay awake longer
 constexpr uint32_t FAILED_CHECKIN_RETRY_S = 120;
+constexpr int HIST_BUF = 120;    // history points kept (in RTC memory) while reports fail: 2 h of driving
+constexpr int HIST_BATCH = 30;   // buffered points sent per report, to keep each request small
 
 // Phase 2.5
 constexpr uint32_t MOVED_ALERT_QUIET_S = 1800;    // at most one "moved" alert per 30 min

@@ -73,6 +73,18 @@ struct Counters {
 
 // State kept through deep sleep (cleared on power loss). Plain data only: RTC variables with
 // constructors would be re-initialised on every wake.
+// One history point, kept while reports fail so a weak-signal stretch doesn't leave a gap in
+// the trip. 16 bytes, so the buffer fits easily in RTC memory (survives deep sleep).
+struct HistPoint {
+  uint32_t t;
+  int32_t latE6, lonE6;
+  uint16_t battMv;    // 0 = none
+  int16_t cabinC10;   // cabin temperature x10; only with HP_CABIN
+  uint8_t mode;
+  uint8_t flags;
+};
+enum : uint8_t { HP_POS = 1, HP_EST = 2, HP_CABIN = 4 };
+
 struct RtcState {
   uint32_t magic;
   uint32_t wakes;
@@ -96,9 +108,13 @@ struct RtcState {
   uint32_t fakeBoardUntil;
   bool modemRadioOff;  // CFUN=0 (on Wi-Fi, critical heat or shutdown)
   uint8_t failStreak;  // parked check-ins failed in a row
+  bool anchorFixTried; // one GPS attempt at home to learn the parked spot after a restart
+  HistPoint hist[HIST_BUF];  // unsent history points, oldest at histHead
+  uint8_t histHead, histCount;
 };
+static_assert(HIST_BUF <= 255, "histHead/histCount are uint8_t");
 RTC_DATA_ATTR static RtcState rtc;
-static constexpr uint32_t RTC_MAGIC = 0xCA7C0DE5;
+static constexpr uint32_t RTC_MAGIC = 0xCA7C0DE7;  // bump when RtcState changes
 static constexpr uint32_t TRIP_VERSION = 1;
 
 static Mode mode = Mode::Parked;
@@ -753,6 +769,20 @@ static void checkCabinHeat(float c) {
   }
 }
 
+static String e6(int32_t v) { return String(v / 1e6, 6); }
+
+static void addHistory(JsonDocument& doc, const HistPoint& p) {
+  JsonObject h = doc["history/" + String(p.t)].to<JsonObject>();
+  if (p.flags & HP_POS) {
+    h["lat"] = serialized(e6(p.latE6));
+    h["lon"] = serialized(e6(p.lonE6));
+    if (p.flags & HP_EST) h["est"] = true;
+  }
+  h["mode"] = modeName((Mode)p.mode);
+  if (p.flags & HP_CABIN) h["cabinC"] = serialized(String(p.cabinC10 / 10.0f, 1));
+  if (p.battMv) h["battMv"] = p.battMv;
+}
+
 static bool report(bool pollCmd) {
   led(0, 0, 40);
   readGnss();
@@ -788,6 +818,12 @@ static bool report(bool pollCmd) {
     s["speedKmh"] = serialized(String(rtc.speedKmh, 1));
     if (now && rtc.lastFixEpoch > 1) s["fixAgeS"] = now - rtc.lastFixEpoch;
     if (rtc.trip.anchorSet) s["moveM"] = (int)rtc.moveM;
+    s["posSrc"] = "gps";
+  } else if (rtc.trip.anchorSet) {
+    // No fix since boot (e.g. rebooted at home, where we skip GPS): show the saved parked spot.
+    s["lat"] = serialized(String(rtc.trip.anchorLat, 6));
+    s["lon"] = serialized(String(rtc.trip.anchorLon, 6));
+    s["posSrc"] = "parked";
   }
   if (hasBatt) {
     s["battMv"] = mv;
@@ -834,18 +870,32 @@ static bool report(bool pollCmd) {
     s["fake"] = nullptr;  // PATCH with null deletes the key
   }
 
+  // History: this report's point, plus up to HIST_BATCH points left over from failed reports.
+  HistPoint cur{};
   if (now) {
-    // Always log battery/temperature; position only once we've had a fix since boot (at home
-    // after a reboot there may be none, and the page skips entries without lat/lon).
-    JsonObject h = doc["history/" + String(now)].to<JsonObject>();
+    // Always log battery/temperature; position only once we've had a fix since boot, or the
+    // saved parked spot (marked est) so the page can start the next trip where the car sat.
+    cur.t = now;
     if (rtc.lastFixEpoch) {
-      h["lat"] = serialized(String(rtc.lat, 6));
-      h["lon"] = serialized(String(rtc.lon, 6));
+      cur.latE6 = lround(rtc.lat * 1e6);
+      cur.lonE6 = lround(rtc.lon * 1e6);
+      cur.flags |= HP_POS;
+    } else if (rtc.trip.anchorSet) {
+      cur.latE6 = lround(rtc.trip.anchorLat * 1e6);
+      cur.lonE6 = lround(rtc.trip.anchorLon * 1e6);
+      cur.flags |= HP_POS | HP_EST;
     }
-    h["mode"] = modeName(mode);
-    if (hasCabin) h["cabinC"] = serialized(String(cabinC, 1));
-    if (hasBatt) h["battMv"] = mv;
+    cur.mode = (uint8_t)mode;
+    if (hasCabin) {
+      cur.cabinC10 = (int16_t)lroundf(cabinC * 10);
+      cur.flags |= HP_CABIN;
+    }
+    if (hasBatt) cur.battMv = (uint16_t)mv;
   }
+  int backlog = min<int>(rtc.histCount, HIST_BATCH);
+  for (int i = 0; i < backlog; i++) addHistory(doc, rtc.hist[(rtc.histHead + i) % HIST_BUF]);
+  if (now) addHistory(doc, cur);
+  s["histQueued"] = rtc.histCount - backlog;
   if (now) {
     for (int i = 0; i < alertCount; i++) {
       // Several alerts in one report: "<epoch>", "<epoch>_1", ... (the page uses parseInt).
@@ -862,6 +912,22 @@ static bool report(bool pollCmd) {
   String body;
   serializeJson(doc, body);
   bool ok = fb.patch(CAR_PATH, body);
+  if (ok) {
+    if (backlog) {
+      rtc.histHead = (rtc.histHead + backlog) % HIST_BUF;
+      rtc.histCount -= backlog;
+      LOG("[report] sent %d buffered points (%u still waiting)\n", backlog, rtc.histCount);
+    }
+  } else if (now) {
+    // Keep this point for the next report that gets through; drop the oldest when full.
+    if (rtc.histCount == HIST_BUF) {
+      rtc.histHead = (rtc.histHead + 1) % HIST_BUF;
+      rtc.histCount--;
+    }
+    rtc.hist[(rtc.histHead + rtc.histCount) % HIST_BUF] = cur;
+    rtc.histCount++;
+    LOG("[report] point kept for later (%u waiting)\n", rtc.histCount);
+  }
   if (ok && now) alertCount = 0;
   if (ok) {
     checkRestoredAge();
@@ -1020,9 +1086,24 @@ static void parkedCheckIn() {
       homeMissing = true;
     }
   }
+  // Driving clears the parked spot (anchor). Once stopped, take it from the last fix if that fix
+  // was taken standing still, so the spot survives a restart and the page can start the next
+  // trip there.
+  Trip& t = rtc.trip;
+  if (!t.anchorSet && rtc.lastFixEpoch && rtc.speedKmh < 10 && (mode == Mode::Recent || mode == Mode::Parked)) {
+    t.anchorSet = true;
+    t.anchorLat = rtc.lat;
+    t.anchorLon = rtc.lon;
+    rtc.moveM = 0;
+    LOG("[gnss] parked spot taken from the last fix\n");
+  }
+  // At home with no parked spot and no fix since a restart: try GPS once to learn it.
+  bool learnSpot = home && !t.anchorSet && rtc.lastFixEpoch == 0 && !rtc.anchorFixTried &&
+                   mode != Mode::LowBatt && mode != Mode::Shutdown;
+  if (learnSpot) rtc.anchorFixTried = true;
   bool hot = (Heat)rtc.heat != Heat::Ok;
   bool needFix = (!sensors.hasMotion() && !hot && !home && mode != Mode::LowBatt && mode != Mode::Shutdown) ||
-                 homeMissing || (rtc.lastFixEpoch == 0 && !home);  // at home the saved anchor will do
+                 homeMissing || (rtc.lastFixEpoch == 0 && !home) || learnSpot;  // else at home the saved anchor will do
   bool gotFix = needFix && waitForFix(GNSS_FIX_TIMEOUT_S);
   if (homeMissing) {
     if (gotFix) {

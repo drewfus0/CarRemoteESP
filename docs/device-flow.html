@@ -1,0 +1,208 @@
+<title>CR-Z Remote Device Logic</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+/* Layout: one reading column; each flow is a numbered panel because the panels follow the device's own order (wake, decide, act, sleep). */
+:root {
+  --bg: #f5f7f8; --panel: #ffffff; --fg: #17212b; --muted: #5b6875; --line: #d9e0e5;
+  --accent: #0b6e8a; --drive: #1d6fd6; --moved: #c2410c; --park: #0f7a4f; --low: #a16207; --off: #6b7280;
+  --sans: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --bg: #0f1418; --panel: #161d23; --fg: #e3e9ee; --muted: #93a1ad; --line: #2a343d;
+  --accent: #4fb3cf; --drive: #6aa8f5; --moved: #f08a55; --park: #4cc38a; --low: #e0b03c; --off: #9aa3ad; color-scheme: dark } }
+:root[data-theme="dark"] {
+  --bg: #0f1418; --panel: #161d23; --fg: #e3e9ee; --muted: #93a1ad; --line: #2a343d;
+  --accent: #4fb3cf; --drive: #6aa8f5; --moved: #f08a55; --park: #4cc38a; --low: #e0b03c; --off: #9aa3ad; color-scheme: dark }
+body { background: var(--bg); color: var(--fg); font-family: var(--sans); font-size: 15px; line-height: 1.55; }
+.wrap { max-width: 960px; margin: 0 auto; padding-block: 28px 48px;
+  padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px));
+  display: grid; gap: 22px; }
+header { display: grid; gap: 6px; }
+h1 { font-size: 1.7rem; font-weight: 600; margin: 0; text-wrap: balance; }
+h2 { font-size: 1.15rem; font-weight: 600; margin: 0; text-wrap: balance; display: flex; gap: 10px; align-items: baseline; }
+h2 .n { font-family: var(--mono); font-size: .85rem; color: var(--accent); }
+p { margin: 0; max-width: 68ch; }
+.muted { color: var(--muted); }
+.fw { font-family: var(--mono); font-size: .8rem; color: var(--muted); letter-spacing: .02em; }
+section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 18px; display: grid; gap: 12px; min-width: 0; }
+.chart { overflow-x: auto; }
+.chart pre.mermaid { margin: 0; background: none; text-align: center; }
+table { border-collapse: collapse; width: 100%; font-size: .92rem; }
+.tablewrap { overflow-x: auto; }
+th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { font-size: .75rem; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); font-weight: 500; }
+td.num { font-family: var(--mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.pill { display: inline-block; font-family: var(--mono); font-size: .8rem; padding: 1px 8px; border-radius: 999px; border: 1.5px solid currentColor; white-space: nowrap; }
+.pill.driving { color: var(--drive); } .pill.moved { color: var(--moved); } .pill.recent, .pill.parked { color: var(--park); }
+.pill.lowbatt { color: var(--low); } .pill.shutdown { color: var(--off); }
+.leds { display: flex; flex-wrap: wrap; gap: 10px 22px; }
+.led { display: flex; align-items: center; gap: 8px; }
+.dot { width: 12px; height: 12px; border-radius: 50%; flex: none; }
+ul { margin: 0; padding-left: 20px; display: grid; gap: 4px; }
+code { font-family: var(--mono); font-size: .88em; }
+</style>
+
+<div class="wrap">
+<header>
+  <h1>CR-Z Remote device logic</h1>
+  <p class="muted">What the ESP32 board in the car does each time it wakes, how it picks a mode, and when it goes back to sleep. Drawn from the firmware source.</p>
+  <p class="fw">firmware phase2.5-0.9 · firmware/src/app/main.cpp</p>
+</header>
+
+<section>
+  <h2><span class="n">Modes</span>At a glance</h2>
+  <div class="tablewrap"><table>
+    <thead><tr><th>Mode</th><th>When</th><th>Reports</th><th>Between reports</th></tr></thead>
+    <tbody>
+      <tr><td><span class="pill driving">driving</span></td><td>Ignition on (or forced from the page)</td><td class="num">every 60 s</td><td>Stays awake. GPS on, cellular, listens for commands live.</td></tr>
+      <tr><td><span class="pill moved">moved</span></td><td>Moved without ignition: GPS moved &gt;150 m or &gt;20 km/h, or home Wi-Fi gone twice with no fix. Lasts 10 min after the last movement.</td><td class="num">every 60 s</td><td>Stays awake, tracking. Listens live unless the board is hot.</td></tr>
+      <tr><td><span class="pill recent">parked_recent</span></td><td>First 30 min after the ignition goes off</td><td class="num">every 5 min</td><td>Deep sleep</td></tr>
+      <tr><td><span class="pill parked">parked</span></td><td>Normal parked state</td><td class="num">every 10 min</td><td>Deep sleep. Interval set from the page (1–60 min); at least 30 min while the board is hot.</td></tr>
+      <tr><td><span class="pill lowbatt">lowbatt</span></td><td>Battery below 3.55 V</td><td class="num">every 60 min</td><td>Deep sleep. One "battery low" alert.</td></tr>
+      <tr><td><span class="pill shutdown">shutdown</span></td><td>Battery below 3.35 V</td><td class="num">once</td><td>Radio off. Wakes on ignition, or every 6 h to see if the battery recovered.</td></tr>
+    </tbody>
+  </table></div>
+  <p class="muted">Battery limits have 100 mV of hysteresis: once low, it needs 3.65 V to leave lowbatt and 3.45 V to leave shutdown.</p>
+</section>
+
+<section>
+  <h2><span class="n">1</span>Wake up</h2>
+  <p>Every run starts here: from deep sleep, after a restart, or at power-on.</p>
+  <div class="chart"><pre class="mermaid">
+flowchart TD
+  W([Wake]) --> SRC{What woke it?}
+  SRC -->|timer| BOOT
+  SRC -->|ignition pin| PIN{Pin still active?}
+  SRC -->|power-on / restart| BOOT
+  PIN -->|no: noise| ZZ1[Back to sleep, no network]
+  PIN -->|yes| BOOT
+  BOOT[Read chip temperature, restore saved state] --> CR{Last run crashed?}
+  CR -->|yes| CRA[Queue 'crashed' alert and log upload] --> MODE
+  CR -->|no| MODE
+  MODE[[Decide mode, see 2]] --> MDM{Modem answers?}
+  MDM -->|no| RED[LED red, sleep 2 min]
+  MDM -->|yes| NEW{Running new firmware not yet confirmed?}
+  NEW -->|yes| CONF[Report until it succeeds, up to 10 min] --> CF{Succeeded?}
+  CF -->|no| RB[Roll back to the old firmware]
+  CF -->|yes| SD
+  NEW -->|no| SD{Shutdown already reported?}
+  SD -->|yes| ZZ2[Sleep until ignition or 6 h]
+  SD -->|no| AW{Driving or moved?}
+  AW -->|yes| LOOP[[Awake loop, see 4]]
+  AW -->|no| PC[[Parked check-in, see 3]]
+  </pre></div>
+</section>
+
+<section>
+  <h2><span class="n">2</span>Decide the mode</h2>
+  <p>Checked in this order; the first match wins. Runs at every wake and on every pass of the awake loop.</p>
+  <div class="chart"><pre class="mermaid">
+flowchart TD
+  A{Page set mode to 'driving'?} -->|yes| D([driving])
+  A -->|no| B{Mode 'auto' and ignition on?}
+  B -->|yes| D
+  B -->|no| C{Battery below 3.35 V?}
+  C -->|yes| S([shutdown])
+  C -->|no| L{Battery below 3.55 V?}
+  L -->|yes| LB([lowbatt])
+  L -->|no| M{Movement in the last 10 min?}
+  M -->|yes| MV([moved])
+  M -->|no| R{Ignition went off under 30 min ago?}
+  R -->|yes| RC([parked_recent])
+  R -->|no| P([parked])
+  </pre></div>
+</section>
+
+<section>
+  <h2><span class="n">3</span>Parked check-in</h2>
+  <p>A short visit for the sleeping modes: usually 2–5 s on home Wi-Fi, up to about 60 s when it needs a GPS fix. Never more than 150 s.</p>
+  <div class="chart"><pre class="mermaid">
+flowchart TD
+  S([Parked check-in]) --> LINK{Known Wi-Fi in range?}
+  LINK -->|yes| WF[Use Wi-Fi, turn modem radio off]
+  LINK -->|no| CELL[Attach to cellular, up to 60 s]
+  CELL --> CU{Connected?}
+  CU -->|no| F2[Sleep 2 min and retry]
+  CU -->|yes| HOME
+  WF --> HOME{On home Wi-Fi?}
+  HOME -->|yes| SPOT{Parked spot saved?}
+  SPOT -->|yes| REP
+  SPOT -->|no, first try since restart| GPS
+  HOME -->|no| MISS{Home Wi-Fi was there last time, ignition off?}
+  MISS -->|yes| GPS2[GPS fix, up to 45 s] --> G2{Fix?}
+  G2 -->|no, 2nd time in a row| MW[Alert 'moved_wifi', mode moved] --> REP
+  G2 -->|no, 1st time| REP
+  G2 -->|yes| MOVE
+  MISS -->|no| GPS[GPS fix, up to 45 s]
+  GPS --> MOVE{More than 150 m from parked spot, or over 20 km/h?}
+  MOVE -->|yes| MG[Alert 'moved_gps', mode moved] --> REP
+  MOVE -->|no| REP
+  REP[Report: status, history point, alerts; pick up any command] --> OK{Report sent?}
+  OK -->|no| F2
+  OK -->|yes| OTA{Firmware update requested and on Wi-Fi?}
+  OTA -->|yes| UPD[Download, install, restart]
+  OTA -->|no| HOT{Board critically hot, 70 °C or more?}
+  HOT -->|yes| ZH[Radio off, sleep 1 h]
+  HOT -->|no| NX{Mode now driving or moved?}
+  NX -->|yes| LOOP[[Awake loop, see 4]]
+  NX -->|no| ZZ[[Sleep, see 5]]
+  </pre></div>
+  <ul class="muted">
+    <li>Away from home Wi-Fi with no motion sensor fitted, every check-in takes a GPS fix. That is how a tow or theft shows up.</li>
+    <li>A page command (ping, interval, mode, locate, OTA and so on) waits for the next check-in, because the board is asleep in between.</li>
+  </ul>
+</section>
+
+<section>
+  <h2><span class="n">4</span>Awake loop: driving and moved</h2>
+  <p>Runs continuously while the car is in use. Commands from the page arrive within seconds over the live stream.</p>
+  <div class="chart"><pre class="mermaid">
+flowchart TD
+  T([Each pass]) --> MC{Mode changed?}
+  MC -->|to parked, recent, lowbatt or shutdown| PK[Record time parked, send a final report] --> ZZ[[Sleep, see 5]]
+  MC -->|no| ST[Service the command stream]
+  ST --> DUE{60 s since last report?}
+  DUE -->|no| T
+  DUE -->|yes| RP[Report over cellular] --> OK{Sent?}
+  OK -->|yes| T
+  OK -->|no| N{How many failures in a row?}
+  N -->|every 3rd| RS[Reset the data connection and the modem's TLS]
+  N -->|2 or more and known Wi-Fi in range| WIFI[Send this report over Wi-Fi]
+  N -->|10| RB[Restart the board]
+  RS --> RT[Retry in 20 s] --> T
+  WIFI --> RT
+  </pre></div>
+  <p class="muted">While moved, any new movement extends the 10-minute window. When it runs out, the mode drops to parked_recent and the board sleeps.</p>
+</section>
+
+<section>
+  <h2><span class="n">5</span>Going to sleep</h2>
+  <div class="chart"><pre class="mermaid">
+flowchart TD
+  Z([Sleep]) --> C[Close connections, GPS off]
+  C --> SV[Save trip state and data counters to flash]
+  SV --> MD{Shutdown or critical heat?}
+  MD -->|yes| RO[Modem radio off]
+  MD -->|no| MS[Let the modem sleep]
+  RO --> WK
+  MS --> WK[Set wake-ups: timer and ignition pin]
+  WK --> LED[Show the result on the LED briefly, then dark]
+  LED --> DS([Deep sleep])
+  </pre></div>
+  <p class="muted">The timer is the mode's interval minus the time already spent awake. The ignition pin isn't armed if the ignition is already on.</p>
+</section>
+
+<section>
+  <h2><span class="n">LED</span>What the light means</h2>
+  <div class="leds">
+    <div class="led"><span class="dot" style="background:var(--drive)"></span>Blue: connecting or reporting</div>
+    <div class="led"><span class="dot" style="background:var(--park)"></span>Green: last report sent</div>
+    <div class="led"><span class="dot" style="background:#dc2626"></span>Red: last report failed, or the modem didn't answer</div>
+    <div class="led"><span class="dot" style="background:var(--off)"></span>Off: asleep</div>
+  </div>
+  <p class="muted">While awake the light keeps the colour of the last report, so a long red stretch while driving means reports are failing.</p>
+</section>
+</div>

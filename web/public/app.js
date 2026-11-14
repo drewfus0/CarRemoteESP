@@ -24,7 +24,20 @@ L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
   maxZoom: 19,
   attribution: "&copy; OpenStreetMap contributors",
 }).addTo(map);
-const marker = L.circleMarker([0, 0], { radius: 8, weight: 3, fillOpacity: 0.9 });
+// The car: a pin drawn above the trips so a trip's end dot never hides it.
+const marker = L.marker([0, 0], {
+  zIndexOffset: 1000,
+  keyboard: false,
+  icon: L.divIcon({
+    className: "car-pin",
+    iconSize: [30, 30],
+    iconAnchor: [15, 15],
+    html: `<svg viewBox="0 0 30 30" width="30" height="30"><circle cx="15" cy="15" r="13" fill="#111827" stroke="#fff" stroke-width="2.5"/>` +
+      `<path d="M8.5 17.5 L10 13 Q10.6 11.5 12.2 11.5 H17.8 Q19.4 11.5 20 13 L21.5 17.5 V20.5 H19.5 V19 H10.5 V20.5 H8.5 Z" fill="#fff"/></svg>`,
+  }),
+}).bindTooltip("");
+let statusPos = null;   // { ll, src } from the device status
+let historyPos = null;  // latest logged position, used if the status has none
 const tripsLayer = L.layerGroup().addTo(map);
 let centred = false;
 
@@ -32,6 +45,7 @@ let centred = false;
 // History has a point per report: every minute while driving/moved, every 5-10 min parked.
 // A trip is a run of driving/moved points; a gap over TRIP_GAP_S or a parked point ends it.
 const TRIP_GAP_S = 15 * 60;
+const PARKED_LINK_S = 3 * 3600;  // a parked check-in this recent marks where the trip began
 const MOVING = new Set(["driving", "moved"]);
 const TRIP_COLOURS = ["#2563eb", "#db2777", "#059669", "#d97706", "#7c3aed", "#0891b2"];
 let trips = [];
@@ -55,19 +69,29 @@ function bearingDeg(a, b) {
 function splitTrips(points) {
   const out = [];
   let cur = null;
-  let lastParked = null;  // where it sat before moving, so the trip starts at the right place
+  // A trip starts where the car was parked, not where the device first noticed it moving
+  // (parked check-ins are 5-10+ min apart, so that can be several km down the road).
+  let lastPos = null;       // last point with a position
+  let lastParkedT = null;   // time of the last parked check-in, with or without a position
   for (const p of points) {
     if (!MOVING.has(p.mode)) {
       if (cur) { out.push(cur); cur = null; }
-      lastParked = p;
+      lastParkedT = p.t;
+      if (p.lat != null) lastPos = p;
       continue;
     }
+    if (p.lat == null) continue;
     if (cur && p.t - cur.pts[cur.pts.length - 1].t > TRIP_GAP_S) { out.push(cur); cur = null; }
     if (!cur) {
       cur = { pts: [] };
-      if (lastParked && p.t - lastParked.t <= TRIP_GAP_S) cur.pts.push(lastParked);
+      if (lastPos && lastParkedT != null && p.t - lastParkedT <= PARKED_LINK_S) {
+        // Left somewhere between the last parked check-in and this point.
+        cur.pts.push({ lat: lastPos.lat, lon: lastPos.lon, t: lastParkedT, parked: true });
+        cur.movingBy = p.t;
+      }
     }
     cur.pts.push(p);
+    lastPos = p;
   }
   if (cur) out.push(cur);
   for (const trip of out) {
@@ -100,10 +124,17 @@ function arrowIcon(colour, deg) {
 function drawTrip(trip, colour, faded) {
   const g = L.layerGroup();
   const ll = trip.pts.map((p) => [p.lat, p.lon]);
-  const opacity = faded ? 0.35 : 0.9;
-  L.polyline(ll, { color: colour, weight: 4, opacity }).addTo(g)
-    .bindTooltip(`${dayFmt(trip.start)} ${timeFmt(trip.start)} → ${timeFmt(trip.end)} · ${trip.km.toFixed(1)} km`, { sticky: true });
-  if (!faded) {
+  const opacity = faded ? 0.6 : 0.95;
+  const tip = `${dayFmt(trip.start)} ${timeFmt(trip.start)} → ${timeFmt(trip.end)} · ${trip.km.toFixed(1)} km`;
+  if (trip.pts[0].parked) {
+    // From the parked spot to the first tracked point the route isn't known: dashed straight line.
+    L.polyline(ll.slice(0, 2), { color: colour, weight: 3, opacity, dashArray: "6 6" }).addTo(g)
+      .bindTooltip(`${tip} (route unknown until ${timeFmt(trip.movingBy)})`, { sticky: true });
+    L.polyline(ll.slice(1), { color: colour, weight: 4, opacity }).addTo(g).bindTooltip(tip, { sticky: true });
+  } else {
+    L.polyline(ll, { color: colour, weight: 4, opacity }).addTo(g).bindTooltip(tip, { sticky: true });
+  }
+  {
     // A chevron every ~10 % of the trip (at least 300 m apart), pointing the way it went.
     const spacing = Math.max(300, (trip.km * 1000) / 10);
     let next = spacing / 2, run = 0;
@@ -113,7 +144,7 @@ function drawTrip(trip, colour, faded) {
       while (d > 0 && run + d >= next) {
         const f = (next - run) / d;
         const at = [a.lat + (b.lat - a.lat) * f, a.lon + (b.lon - a.lon) * f];
-        L.marker(at, { icon: arrowIcon(colour, bearingDeg(a, b)), interactive: false, keyboard: false }).addTo(g);
+        L.marker(at, { icon: arrowIcon(colour, bearingDeg(a, b)), interactive: false, keyboard: false, opacity: faded ? 0.75 : 1 }).addTo(g);
         next += spacing;
       }
       run += d;
@@ -121,8 +152,10 @@ function drawTrip(trip, colour, faded) {
   }
   const first = trip.pts[0], last = trip.pts[trip.pts.length - 1];
   L.circleMarker([first.lat, first.lon], { radius: 6, color: colour, weight: 3, fillColor: "#fff", fillOpacity: 1, opacity })
-    .bindTooltip(`Start ${timeFmt(trip.start)}`).addTo(g);
-  L.circleMarker([last.lat, last.lon], { radius: 6, color: "#fff", weight: 2, fillColor: colour, fillOpacity: faded ? 0.4 : 1 })
+    .bindTooltip(first.parked
+      ? `Parked here at ${timeFmt(trip.start)}; moving by ${timeFmt(trip.movingBy)}`
+      : `Start ${timeFmt(trip.start)}`).addTo(g);
+  L.circleMarker([last.lat, last.lon], { radius: 6, color: "#fff", weight: 2, fillColor: colour, fillOpacity: faded ? 0.7 : 1 })
     .bindTooltip(`End ${timeFmt(trip.end)}`).addTo(g);
   return g;
 }
@@ -153,16 +186,34 @@ function renderTrips() {
     li.append(btn);
     list.append(li);
   });
-  $("allTrips").hidden = selectedTrip === null;
 }
 
 function selectTrip(i) {
   selectedTrip = i;
   renderTrips();
-  if (i !== null) map.fitBounds(L.latLngBounds(trips[i].pts.map((p) => [p.lat, p.lon])), { padding: [30, 30] });
+  const pts = (i === null ? trips.flatMap((t) => t.pts) : trips[i].pts).map((p) => [p.lat, p.lon]);
+  if (i === null && carPos()) pts.push(carPos().ll);
+  if (pts.length) map.fitBounds(L.latLngBounds(pts), { padding: [30, 30], maxZoom: 16 });
+}
+
+function carPos() {
+  if (statusPos) return statusPos;
+  if (historyPos) return { ll: historyPos, src: "history" };
+  return null;
+}
+
+const CAR_TIPS = { gps: "Car (GPS)", parked: "Car (saved parked spot, no fix since restart)", history: "Car (last logged position)" };
+function updateCar() {
+  const c = carPos();
+  if (!c) { marker.remove(); return; }
+  marker.setLatLng(c.ll).setTooltipContent(CAR_TIPS[c.src] || "Car").addTo(map);
+  if (!centred) { map.setView(c.ll, 15); centred = true; }
 }
 
 function setHistory(points) {
+  const withPos = points.filter((p) => p.lat != null);
+  historyPos = withPos.length ? [withPos[withPos.length - 1].lat, withPos[withPos.length - 1].lon] : null;
+  updateCar();
   trips = splitTrips(points);
   trips.forEach((t, i) => { t.colour = TRIP_COLOURS[i % TRIP_COLOURS.length]; });
   if (selectedTrip !== null && selectedTrip >= trips.length) selectedTrip = null;
@@ -255,16 +306,16 @@ function renderStatus() {
     setText("signal", csq === 99 ? "none" : `${csq}/31`, csq >= 15 && csq !== 99 ? "ok" : csq >= 8 && csq !== 99 ? "warn" : "bad");
     $("signalSub").textContent = [s.plmn, (s.band || "").replace("EUTRAN-", ""), s.rsrp ? `${s.rsrp} dBm` : ""].filter(Boolean).join(" · ");
   }
-  if (s.lat != null) {
+  statusPos = s.lat != null ? { ll: [s.lat, s.lon], src: s.posSrc === "parked" ? "parked" : "gps" } : null;
+  if (s.lat != null && s.posSrc !== "parked") {
     const fresh = (s.fixAgeS ?? 9999) < 600;
     setText("gps", fresh ? "fix" : "stale", fresh ? "ok" : "warn");
     $("gpsSub").textContent = `${s.sats ?? "?"} sats · HDOP ${s.hdop ?? "?"} · fix ${s.fixAgeS ?? "?"} s old`;
-    const ll = [s.lat, s.lon];
-    marker.setLatLng(ll).addTo(map);
-    if (!centred) { map.setView(ll, 15); centred = true; }
   } else {
     setText("gps", "no fix", "warn");
+    $("gpsSub").textContent = s.lat != null ? "map shows the saved parked spot" : "";
   }
+  updateCar();
   if (s.dataKB != null) {
     $("data").textContent = s.dataKB >= 1024 ? `${(s.dataKB / 1024).toFixed(1)} MB` : `${s.dataKB} KB`;
   }
@@ -400,7 +451,7 @@ function startListening() {
     const pts = [];
     snap.forEach((c) => {
       const v = c.val();
-      if (v.lat != null) pts.push({ t: parseInt(c.key, 10), lat: v.lat, lon: v.lon, mode: v.mode });
+      pts.push({ t: parseInt(c.key, 10), lat: v.lat ?? null, lon: v.lon ?? null, mode: v.mode });
     });
     setHistory(pts);
   });
