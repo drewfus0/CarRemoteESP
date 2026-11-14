@@ -123,11 +123,11 @@
         <button id="setInterval">Set</button>
       </div>
       <div class="row" style="margin-top:10px">
-        <label class="row">Mode
+        <label class="row">Ignition
           <select id="modeSel">
-            <option value="auto">Auto (ignition)</option>
-            <option value="driving">Force driving</option>
-            <option value="parked">Force parked</option>
+            <option value="auto">Auto (ignition wire)</option>
+            <option value="on">Force on (driving)</option>
+            <option value="off">Force off (parked)</option>
           </select>
         </label>
         <button id="setMode">Set</button>
@@ -139,8 +139,10 @@
         <button id="setHotAlert">Set</button>
         <span class="muted">(0 = off)</span>
       </div>
+      <p class="muted" id="settingsState" style="margin-bottom:0"></p>
       <p class="muted" style="margin-bottom:0">Driving or moving: commands arrive within seconds.
-         Parked: at the next check-in. Lock/unlock arrive in Phase 4, with signed commands.</p>
+         Parked: at the next check-in, one command at a time (settings changes are combined).
+         Lock/unlock arrive in Phase 4, with signed commands.</p>
       <p id="cmdState" style="margin-bottom:0"></p>
     </section>
 
@@ -152,12 +154,19 @@
     <section class="card">
       <details id="debug">
         <summary>Debug</summary>
-        <p class="muted">Test tools. Fake values expire after 60 minutes, or on a power cycle.</p>
+        <div class="row">
+          <button id="debugOn">Turn on debug mode (60 min)</button>
+          <button id="debugOff" hidden>Turn off debug mode</button>
+        </div>
+        <p class="muted" id="debugState" style="margin:6px 0 10px"></p>
         <div class="row">
           <button id="diagBtn">Diagnostics</button>
           <button id="rebootBtn">Reboot device</button>
-          <button id="fakeMoveBtn">Fake "moved" (10 min)</button>
           <button id="resetDataBtn">Reset data counter</button>
+        </div>
+        <h2 style="margin-top:18px">Test tools <span class="muted" style="font-weight:400">(debug mode only; fake values expire after 60 minutes)</span></h2>
+        <div class="row">
+          <button id="fakeMoveBtn">Fake "moved" (10 min)</button>
         </div>
         <div class="row" style="margin-top:10px">
           <label class="row">Fake battery <input type="number" id="fakeBatt" min="0" max="4300" step="10" placeholder="mV"></label>

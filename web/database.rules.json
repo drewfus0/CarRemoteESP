@@ -37,6 +37,10 @@
         "alerts": {
           ".write": "auth != null && auth.uid === root.child('acl').child($car).child('device').val()"
         },
+        "config": {
+          ".write": "auth != null && auth.uid === root.child('acl').child($car).child('device').val()",
+          ".validate": "newData.child('rev').isNumber()"
+        },
         "cmd": {
           ".write": "auth != null && auth.uid === root.child('acl').child($car).child('owner').val()",
           ".validate": "newData.hasChildren(['seq', 'action']) && newData.child('seq').isNumber() && newData.child('action').isString() && newData.child('action').val().length <= 32"

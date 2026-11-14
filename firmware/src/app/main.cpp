@@ -35,12 +35,16 @@ static Sensors sensors;
 
 static const String CAR_PATH = String("/cars/") + CAR_ID;
 
-enum class Mode : uint8_t { Driving, Moved, Recent, Parked, LowBatt, Shutdown };
+// Three states. Moving: awake, GPS on, reporting every minute (ignition on, or the car moved
+// without it). Parked: deep sleep between check-ins; the interval depends on the reason (just
+// parked, low battery, hot board). Shutdown: battery flat, radio off.
+enum class Mode : uint8_t { Moving, Parked, Shutdown };
+// The page's mode setting overrides the ignition input: Driving = treat as on, Parked = as off.
 enum class Override : uint8_t { Auto, Driving, Parked };
 enum class Heat : uint8_t { Ok, Hot, Critical };
 
 static const char* modeName(Mode m) {
-  static const char* names[] = {"driving", "moved", "parked_recent", "parked", "low_batt", "shutdown"};
+  static const char* names[] = {"moving", "parked", "shutdown"};
   return names[(int)m];
 }
 static const char* overrideName(Override o) {
@@ -51,7 +55,7 @@ static const char* heatName(Heat h) {
   static const char* names[] = {"ok", "hot", "critical"};
   return names[(int)h];
 }
-static bool isAwakeMode(Mode m) { return m == Mode::Driving || m == Mode::Moved; }
+static bool isAwakeMode(Mode m) { return m == Mode::Moving; }
 
 // Trip state that must survive power loss (A2). Mirrored to flash only when it changes.
 struct Trip {
@@ -96,6 +100,8 @@ struct RtcState {
   uint8_t lastMode;
   uint8_t heat;
   bool lowBattAlerted;
+  bool battLow;        // below LOW_BATT_MV (with hysteresis): parked check-ins hourly
+  uint32_t debugUntil; // debug mode (test commands, debug log) active until this epoch
   bool fixRequested;
   bool restoredUnchecked;  // trip restored from flash; check its age once the clock is known
   Trip trip, tripSaved;
@@ -111,10 +117,19 @@ struct RtcState {
   bool anchorFixTried; // one GPS attempt at home to learn the parked spot after a restart
   HistPoint hist[HIST_BUF];  // unsent history points, oldest at histHead
   uint8_t histHead, histCount;
+  bool cfgUnsent;  // /config in the database is out of date: send it with the next write
+  // Ack of the latest command, not yet written (goes out with the next report or ack write).
+  struct {
+    bool pending;
+    bool viaStream;
+    uint64_t seq;
+    char action[16];
+    char result[96];
+  } ack;
 };
 static_assert(HIST_BUF <= 255, "histHead/histCount are uint8_t");
 RTC_DATA_ATTR static RtcState rtc;
-static constexpr uint32_t RTC_MAGIC = 0xCA7C0DE7;  // bump when RtcState changes
+static constexpr uint32_t RTC_MAGIC = 0xCA7C0DE9;  // bump when RtcState changes
 static constexpr uint32_t TRIP_VERSION = 1;
 
 static Mode mode = Mode::Parked;
@@ -129,7 +144,10 @@ static bool networkUp = false;
 static bool gnssOn = false;
 static bool modemReady = false;  // UART open and modem answering
 static String wakeModemState;     // modem CFUN/GNSS/CSCLK as found at wake (power hunt)
+static uint32_t cfgRev = 0;        // settings revision; 0 = none saved on this device yet
+static bool cfgChecked = false;   // looked in /config for settings to restore (this boot)
 static bool rebootPending = false;
+static bool crashPending = false;
 static bool diagPending = false;
 static bool logPending = false;       // upload the log after the current command/report
 static const char* logReason = "request";
@@ -160,17 +178,36 @@ static bool alertQueued(const char* type) {
 static void led(uint8_t r, uint8_t g, uint8_t b) { neopixelWrite(PIN_RGB_LED, g, r, b); }
 
 static bool ignitionOn() { return digitalRead(PIN_IGN_SENSE) == LOW; }
+// Ignition as the mode logic sees it, after the page's override.
+static bool ignitionEffective() {
+  return override_ == Override::Driving || (override_ == Override::Auto && ignitionOn());
+}
 
 // ---------------------------------------------------------------------------
-// Fake values (A5)
+// Debug mode and fake values (A5)
 
+static bool debugActive() {
+  uint32_t now = nowEpoch();
+  return rtc.debugUntil && now && now < rtc.debugUntil;
+}
 static bool fakeBattActive() { return rtc.fakeBattUntil && nowEpoch() < rtc.fakeBattUntil; }
 static bool fakeBoardActive() { return rtc.fakeBoardUntil && nowEpoch() < rtc.fakeBoardUntil; }
+
+static void endDebug() {
+  rtc.debugUntil = 0;
+  rtc.fakeBattUntil = 0;
+  rtc.fakeBoardUntil = 0;
+  logSetDebug(false);
+}
 
 static void expireFakes() {
   uint32_t now = nowEpoch();
   if (rtc.fakeBattUntil && now >= rtc.fakeBattUntil) rtc.fakeBattUntil = 0;
   if (rtc.fakeBoardUntil && now >= rtc.fakeBoardUntil) rtc.fakeBoardUntil = 0;
+  if (rtc.debugUntil && now >= rtc.debugUntil) {
+    LOG("[debug] debug mode timed out\n");
+    endDebug();
+  }
 }
 
 static bool readBattery(int& mv, float& pct) {
@@ -253,6 +290,130 @@ static void checkRestoredAge() {
 }
 
 // ---------------------------------------------------------------------------
+// Settings (config)
+//
+// The device is the source of truth: it keeps its settings in flash and mirrors the full set to
+// /cars/<car>/config, with a revision number, whenever they change (and after every power-on).
+// The page changes them with a "config" command carrying only the changed keys plus the
+// revision it last saw. After a flash erase (no revision saved) the device restores them from
+// /config, once per boot.
+
+struct Settings {
+  uint32_t intervalS;
+  Override ign;
+  float hotAlertC;
+};
+
+static const char* ignitionName(Override o) {
+  static const char* names[] = {"auto", "on", "off"};
+  return names[(int)o];
+}
+
+static Settings currentSettings() { return {parkedIntervalS, override_, hotAlertC}; }
+
+static void useSettings(const Settings& s) {
+  if (s.hotAlertC != hotAlertC) rtc.trip.cabinHot = false;  // re-arm with the new threshold
+  parkedIntervalS = s.intervalS;
+  override_ = s.ign;
+  hotAlertC = s.hotAlertC;
+}
+
+static void saveSettings() {
+  prefs.putUInt("pinterval", parkedIntervalS);
+  prefs.putUChar("override", (uint8_t)override_);
+  prefs.putFloat("hotalert", hotAlertC);
+  prefs.putUInt("cfgrev", cfgRev);
+  rtc.cfgUnsent = true;
+}
+
+// Reads the keys present in c into s (unknown keys are ignored). Returns "" if all are valid,
+// else why not; `changes` lists what differs from s as it was.
+static String parseSettings(JsonObjectConst c, Settings& s, String& changes) {
+  auto note = [&](const String& t) { changes += (changes.length() ? ", " : "") + t; };
+  for (JsonPairConst kv : c) {
+    String k = kv.key().c_str();
+    if (k == "intervalS") {
+      uint32_t v = kv.value() | 0;
+      if (v < MIN_PARKED_INTERVAL_S || v > MAX_PARKED_INTERVAL_S) return "interval out of range";
+      if (v != s.intervalS) note("interval " + String(v) + " s");
+      s.intervalS = v;
+    } else if (k == "ignition") {
+      String v = kv.value() | "";
+      Override o;
+      if (v == "auto") o = Override::Auto;
+      else if (v == "on" || v == "driving") o = Override::Driving;
+      else if (v == "off" || v == "parked") o = Override::Parked;
+      else return "ignition: use auto, on or off";
+      if (o != s.ign) note(String("ignition ") + ignitionName(o));
+      s.ign = o;
+    } else if (k == "hotAlertC") {
+      float v = kv.value() | -1.0f;
+      if (v != 0 && (v < 30 || v > 80)) return "heat alert: use 30-80 C, or 0 for off";
+      if (v != s.hotAlertC) note(v ? "heat alert " + String(v, 0) + " C" : String("heat alert off"));
+      s.hotAlertC = v;
+    }
+  }
+  return "";
+}
+
+static void addConfig(JsonDocument& doc) {
+  JsonObject c = doc["config"].to<JsonObject>();
+  c["rev"] = cfgRev;
+  c["intervalS"] = parkedIntervalS;
+  c["ignition"] = ignitionName(override_);
+  c["hotAlertC"] = hotAlertC;
+  c["fw"] = FW_VERSION;
+  c["ts"][".sv"] = "timestamp";
+}
+
+// Takes the settings from /config (after a flash erase, or when the page has seen a newer
+// revision than this device has). With nothing there, keeps the device's own and publishes them.
+static bool restoreSettings() {
+  String json;
+  if (!fb.get(CAR_PATH + "/config", json)) return false;
+  cfgChecked = true;
+  JsonDocument d;
+  Settings s = currentSettings();
+  String changes;
+  if (json != "null" && !deserializeJson(d, json) && d.is<JsonObject>() &&
+      parseSettings(d.as<JsonObjectConst>(), s, changes).isEmpty()) {
+    useSettings(s);
+    cfgRev = max<uint32_t>(cfgRev, d["rev"] | 0);
+    LOG("[config] restored rev %lu from the database (%s)\n", cfgRev, changes.length() ? changes.c_str() : "no change");
+  } else {
+    LOG("[config] nothing to restore; keeping this device's settings\n");
+  }
+  if (!cfgRev) cfgRev = 1;
+  saveSettings();
+  return true;
+}
+
+// The "config" command: { config: { intervalS?, ignition?, hotAlertC? }, cfgRev: <rev the page saw> }.
+// All or nothing: one bad value refuses the lot.
+static String configCommand(JsonDocument& cmd) {
+  JsonObjectConst c = cmd["config"];
+  if (c.isNull()) return "refused: no settings";
+  uint32_t seen = cmd["cfgRev"] | 0;
+  if (seen > cfgRev) restoreSettings();  // the database is ahead of this device: catch up first
+  Settings s = currentSettings();
+  String changes;
+  String err = parseSettings(c, s, changes);
+  if (err.length()) return "refused: " + err;
+  if (changes.isEmpty()) {
+    rtc.cfgUnsent = true;  // resend so the page's copy matches
+    return "no change";
+  }
+  uint32_t before = cfgRev;
+  useSettings(s);
+  cfgRev++;
+  saveSettings();
+  LOG("[config] rev %lu: %s\n", cfgRev, changes.c_str());
+  String r = changes;
+  if (seen && seen < before) r += " (settings had changed since your page loaded them)";
+  return r;
+}
+
+// ---------------------------------------------------------------------------
 // Modes and heat
 
 static Heat evalHeat(float c) {
@@ -275,39 +436,54 @@ static void updateHeat(bool live) {
   }
 }
 
+// Ignition went off (or movement stopped) less than RECENT_WINDOW_S ago.
+static bool justParked() {
+  uint32_t now = nowEpoch();
+  return now && rtc.trip.ignOffEpoch && now - rtc.trip.ignOffEpoch < RECENT_WINDOW_S;
+}
+
 static uint32_t intervalFor(Mode m) {
-  uint32_t s;
-  switch (m) {
-    case Mode::Driving: return DRIVING_REPORT_S;
-    case Mode::Moved: return MOVED_REPORT_S;
-    case Mode::Recent: s = RECENT_INTERVAL_S; break;
-    case Mode::LowBatt: s = LOW_BATT_INTERVAL_S; break;
-    case Mode::Shutdown: return 0;
-    default: s = parkedIntervalS;
-  }
+  if (m == Mode::Moving) return MOVING_REPORT_S;
+  if (m == Mode::Shutdown) return 0;
+  // Parked: the check-in interval depends on why it's parked.
+  uint32_t s = rtc.battLow ? LOW_BATT_INTERVAL_S : justParked() ? RECENT_INTERVAL_S : parkedIntervalS;
   if ((Heat)rtc.heat != Heat::Ok) s = max(s, HOT_MIN_INTERVAL_S);
   return s;
 }
 
 static Mode decideMode() {
-  if (override_ == Override::Driving) return Mode::Driving;
-  if (override_ == Override::Auto && ignitionOn()) return Mode::Driving;
+  if (ignitionEffective()) return Mode::Moving;
   int mv = batteryMv();
   if (mv) {
-    Mode last = (Mode)rtc.lastMode;
-    bool wasLow = last == Mode::LowBatt || last == Mode::Shutdown;
-    if (mv < SHUTDOWN_MV + (last == Mode::Shutdown ? BATT_HYSTERESIS_MV : 0)) return Mode::Shutdown;
-    if (mv < LOW_BATT_MV + (wasLow ? BATT_HYSTERESIS_MV : 0)) return Mode::LowBatt;
+    bool wasShutdown = (Mode)rtc.lastMode == Mode::Shutdown;
+    if (mv < SHUTDOWN_MV + (wasShutdown ? BATT_HYSTERESIS_MV : 0)) {
+      rtc.battLow = true;
+      return Mode::Shutdown;
+    }
+    rtc.battLow = mv < LOW_BATT_MV + (rtc.battLow ? BATT_HYSTERESIS_MV : 0);
   }
+  // On a low battery, movement without ignition isn't tracked (hourly check-ins only).
   uint32_t now = nowEpoch();
-  if (now && now < rtc.trip.movedUntilEpoch) return Mode::Moved;
-  if (now && rtc.trip.ignOffEpoch && now - rtc.trip.ignOffEpoch < RECENT_WINDOW_S) return Mode::Recent;
+  if (!rtc.battLow && now && now < rtc.trip.movedUntilEpoch) return Mode::Moving;
   return Mode::Parked;
 }
 
-// Stream: always while driving; while moved only if the board isn't hot (A6).
+// Why the board is in its current mode, for the page and the log.
+static const char* reasonName() {
+  switch (mode) {
+    case Mode::Moving: return ignitionEffective() ? "ignition" : "movement";
+    case Mode::Shutdown: return "battery flat";
+    default:
+      if (rtc.battLow) return "low battery";
+      if ((Heat)rtc.heat != Heat::Ok) return "board hot";
+      if (justParked()) return "just parked";
+      return "normal";
+  }
+}
+
+// Stream: always with the ignition on; moving without it, only if the board isn't hot (A6).
 static bool wantStream() {
-  return mode == Mode::Driving || (mode == Mode::Moved && (Heat)rtc.heat == Heat::Ok);
+  return mode == Mode::Moving && (ignitionEffective() || (Heat)rtc.heat == Heat::Ok);
 }
 
 static uint32_t dataBytesEstimate() {
@@ -392,7 +568,7 @@ static float distanceM(double lat1, double lon1, double lat2, double lon2) {
 // extending MOVED and a stop lets it expire back to parked.
 static void checkGpsMove(const GnssFix& f) {
   Trip& t = rtc.trip;
-  if (mode == Mode::Driving) {
+  if (mode == Mode::Moving && ignitionEffective()) {  // driving: no parked spot
     t.anchorSet = false;
     return;
   }
@@ -413,7 +589,7 @@ static void checkGpsMove(const GnssFix& f) {
   t.anchorLon = f.lon;
   uint32_t now = nowEpoch();
   if (!now) return;
-  if (mode != Mode::Moved) movedAlert("moved_gps");
+  if (mode != Mode::Moving) movedAlert("moved_gps");
   t.movedUntilEpoch = now + MOVED_TRACK_S;
 }
 
@@ -500,6 +676,7 @@ static bool writeDiag() {
   d["override"] = overrideName(override_);
   d["parkedIntervalS"] = parkedIntervalS;
   d["hotAlertC"] = hotAlertC;
+  d["cfgRev"] = cfgRev;
   d["heat"] = heatName((Heat)rtc.heat);
   d["wakeBoardC"] = serialized(String(wakeBoardC, 1));
   d["liveBoardC"] = serialized(String(temperatureRead(), 1));
@@ -599,33 +776,17 @@ static String runCommand(JsonDocument& cmd) {
   String action = cmd["action"] | "";
   uint32_t now = nowEpoch();
   if (action == "ping") return "pong";
-  if (action == "interval") {
-    uint32_t v = cmd["value"] | 0;
-    if (v < MIN_PARKED_INTERVAL_S || v > MAX_PARKED_INTERVAL_S) return "refused: out of range";
-    parkedIntervalS = v;
-    prefs.putUInt("pinterval", v);
-    return String("parked interval=") + v + "s";
-  }
-  if (action == "mode") {
-    String v = cmd["value"] | "";
-    if (v == "auto") override_ = Override::Auto;
-    else if (v == "driving") override_ = Override::Driving;
-    else if (v == "parked") override_ = Override::Parked;
-    else return "refused: use auto, driving or parked";
-    prefs.putUChar("override", (uint8_t)override_);
-    return "mode=" + v;
+  if (action == "config") return configCommand(cmd);
+  if (action == "interval" || action == "mode" || action == "hotalert") {  // pages before 0.12
+    JsonDocument c;
+    const char* key = action == "interval" ? "intervalS" : action == "mode" ? "ignition" : "hotAlertC";
+    c["config"][key] = cmd["value"];
+    return configCommand(c);
   }
   if (action == "locate") {
+    if (mode == Mode::Shutdown) return "refused: battery too low";
     rtc.fixRequested = true;
     return "fix requested";
-  }
-  if (action == "hotalert") {
-    float v = cmd["value"] | -1.0f;
-    if (v != 0 && (v < 30 || v > 80)) return "refused: use 30-80 C, or 0 for off";
-    hotAlertC = v;
-    prefs.putFloat("hotalert", v);
-    rtc.trip.cabinHot = false;  // re-arm with the new threshold
-    return v ? "cabin heat alert at " + String(v, 0) + " C" : String("cabin heat alert off");
   }
   if (action == "diag") {
     diagPending = true;
@@ -640,6 +801,21 @@ static String runCommand(JsonDocument& cmd) {
     logReason = "request";
     return "log coming";
   }
+  if (action == "debug") {
+    String v = cmd["value"] | "";
+    if (v == "off") {
+      endDebug();
+      return "debug mode off";
+    }
+    if (v != "on") return "refused: use on or off";
+    if (!now) return "refused: clock not set";
+    rtc.debugUntil = now + DEBUG_TTL_S;
+    logSetDebug(true);
+    return "debug mode on for 60 min";
+  }
+  // Test commands below work only in debug mode, so they can't be used by mistake in service.
+  bool testCmd = action == "crash" || action == "fakebatt" || action == "fakeboard" || action == "fakemove";
+  if (testCmd && !debugActive()) return "refused: turn on debug mode first";
   if (action == "loglevel") {
     String v = cmd["value"] | "";
     if (v != "info" && v != "debug") return "refused: use info or debug";
@@ -651,16 +827,14 @@ static String runCommand(JsonDocument& cmd) {
     return "scanning";
   }
   if (action == "ota") {
+    if (rtc.battLow) return "refused: battery too low";
     String v = cmd["value"] | "";
     return ota::request(v, cmd["cell"] | false);
   }
-#ifdef DEBUG_COMMANDS
   if (action == "crash") {
-    LOG("[cmd] crashing on purpose\n");
-    Serial.flush();
-    abort();
+    crashPending = true;
+    return "crashing after this report";
   }
-#endif
   if (action == "fakebatt") {
     int v = cmd["value"] | -1;
     if (v == 0) {
@@ -702,57 +876,90 @@ static String runCommand(JsonDocument& cmd) {
   return "refused: unknown action";
 }
 
-static bool handleCommandJson(const String& json) {
-  if (json.isEmpty() || json == "null") return true;
+// A new command: record its seq (so a crash can never replay it), run its quick part now, and
+// keep its ack for the next write: the report (parked) or an immediate ack write (streaming).
+// Slow work (diag, log, Wi-Fi scan, reboot, crash) runs after that write, in runDeferred().
+// Returns true if a new command ran.
+static bool takeCommand(const String& json, bool viaStream) {
+  if (json.isEmpty() || json == "null") return false;
   JsonDocument cmd;
-  if (deserializeJson(cmd, json)) return true;
+  if (deserializeJson(cmd, json)) return false;
   uint64_t seq = cmd["seq"] | (uint64_t)0;
-  if (seq <= prefs.getULong64("cmdseq", 0)) return true;
+  if (seq <= prefs.getULong64("cmdseq", 0)) return false;
 
-  // Record the sequence number before acting, so a crash can never replay a command.
   prefs.putULong64("cmdseq", seq);
   String result = runCommand(cmd);
   LOG("[cmd] seq %llu %s -> %s\n", seq, (const char*)(cmd["action"] | "?"), result.c_str());
+  rtc.ack.pending = true;
+  rtc.ack.viaStream = viaStream;
+  rtc.ack.seq = seq;
+  strlcpy(rtc.ack.action, cmd["action"] | "", sizeof(rtc.ack.action));
+  strlcpy(rtc.ack.result, result.c_str(), sizeof(rtc.ack.result));
+  return true;
+}
 
-  JsonDocument ack;
-  JsonObject a = ack["ack"].to<JsonObject>();
-  a["seq"] = seq;
-  a["action"] = cmd["action"] | "";
-  a["result"] = result;
-  a["via"] = stream.healthy() ? "stream" : "poll";
+// Reads /cmd once. Returns true if a new command ran.
+static bool pollCommand() {
+  String json;
+  return fb.get(CAR_PATH + "/cmd", json) && takeCommand(json, false);
+}
+
+static void addAck(JsonDocument& doc) {
+  JsonObject a = doc["ack"].to<JsonObject>();
+  a["seq"] = rtc.ack.seq;
+  a["action"] = rtc.ack.action;
+  a["result"] = rtc.ack.result;
+  a["via"] = rtc.ack.viaStream ? "stream" : "poll";
   a["ts"][".sv"] = "timestamp";
-  String body;
-  serializeJson(ack, body);
-  bool ok = fb.patch(CAR_PATH, body);
+}
 
-  if (diagPending) {
-    diagPending = false;
-    writeDiag();
+// Streaming: write the ack (and settings) straight away rather than with the next report.
+// If it fails they stay pending and go out with the next report.
+static bool sendAckNow() {
+  if (!rtc.ack.pending && !rtc.cfgUnsent) return true;
+  JsonDocument doc;
+  if (rtc.ack.pending) addAck(doc);
+  if (rtc.cfgUnsent) addConfig(doc);
+  String body;
+  serializeJson(doc, body);
+  bool ok = fb.patch(CAR_PATH, body);
+  if (ok) rtc.ack.pending = rtc.cfgUnsent = false;
+  return ok;
+}
+
+// Work a command asked for that must wait until its ack is written. Uploads need the link;
+// reboot and crash happen regardless.
+static void runDeferred(bool linkOk) {
+  if (linkOk) {
+    if (diagPending) {
+      diagPending = false;
+      writeDiag();
+    }
+    if (logPending) {  // also set after a crash
+      logPending = false;
+      uploadLog(logReason);
+    }
+    if (wifiScanPending) {
+      wifiScanPending = false;
+      writeWifiScan();
+    }
   }
-  if (logPending) {
-    logPending = false;
-    uploadLog(logReason);
-  }
-  if (wifiScanPending) {
-    wifiScanPending = false;
-    writeWifiScan();
-  }
-  if (rebootPending) {
-    LOG("[cmd] rebooting\n");
+  if (rebootPending || crashPending) {
     saveTrip();
     saveCounters(true);
     stream.close();
     tls.close();
+    wifiHttps.close();
+    if (crashPending) {
+      LOG("[cmd] crashing on purpose\n");
+      Serial.flush();
+      abort();
+    }
+    LOG("[cmd] rebooting\n");
     Serial.flush();
     delay(200);
     ESP.restart();
   }
-  return ok;
-}
-
-static bool pollCommand() {
-  String json;
-  return fb.get(CAR_PATH + "/cmd", json) && handleCommandJson(json);
 }
 
 // ---------------------------------------------------------------------------
@@ -783,8 +990,13 @@ static void addHistory(JsonDocument& doc, const HistPoint& p) {
   if (p.battMv) h["battMv"] = p.battMv;
 }
 
+// One write with everything: status, history, alerts, plus the latest command's ack and the
+// settings when they're waiting. With pollCmd the command is read and run first, so the report
+// already shows its effect.
 static bool report(bool pollCmd) {
   led(0, 0, 40);
+  if (!cfgRev && !cfgChecked) restoreSettings();  // no settings saved (flash erased): look in /config
+  if (pollCmd && pollCommand() && !isAwakeMode(mode)) updateHeat(false);  // e.g. fakeboard
   readGnss();
   NetInfo net;
   if (!onWifi && modemReady && !rtc.modemRadioOff) net = modem.netInfo();
@@ -806,10 +1018,10 @@ static bool report(bool pollCmd) {
   JsonObject s = doc["status"].to<JsonObject>();
   s["ts"][".sv"] = "timestamp";
   s["mode"] = modeName(mode);
-  s["override"] = overrideName(override_);
+  s["reason"] = reasonName();
+  if (debugActive()) s["debugUntil"] = rtc.debugUntil;
   s["ign"] = ignitionOn();
-  s["intervalS"] = intervalFor(mode);
-  s["parkedIntervalS"] = parkedIntervalS;
+  s["intervalS"] = intervalFor(mode);  // current interval; the settings themselves are in /config
   if (rtc.lastFixEpoch) {
     s["lat"] = serialized(String(rtc.lat, 6));
     s["lon"] = serialized(String(rtc.lon, 6));
@@ -833,7 +1045,6 @@ static bool report(bool pollCmd) {
     s["cabinC"] = serialized(String(cabinC, 1));
     if (!isnan(rh)) s["rh"] = serialized(String(rh, 0));
   }
-  s["hotAlertC"] = hotAlertC;
   s["boardC"] = serialized(String(boardC(isAwakeMode(mode)), 1));
   s["heat"] = heatName((Heat)rtc.heat);
   s["motionSensor"] = sensors.hasMotion();
@@ -908,11 +1119,16 @@ static bool report(bool pollCmd) {
       }
     }
   }
+  bool withAck = rtc.ack.pending, withCfg = rtc.cfgUnsent;
+  if (withAck) addAck(doc);
+  if (withCfg) addConfig(doc);
 
   String body;
   serializeJson(doc, body);
   bool ok = fb.patch(CAR_PATH, body);
   if (ok) {
+    if (withAck) rtc.ack.pending = false;
+    if (withCfg) rtc.cfgUnsent = false;
     if (backlog) {
       rtc.histHead = (rtc.histHead + backlog) % HIST_BUF;
       rtc.histCount -= backlog;
@@ -933,19 +1149,16 @@ static bool report(bool pollCmd) {
     checkRestoredAge();
     saveTrip();
   }
-  if (ok && pollCmd) ok = pollCommand();
   if (ok) {
     ota::confirm();  // a new image is good once it has reported (no-op otherwise)
     if (ota::statusDirty()) writeOtaStatus();
-    if (logPending) {  // e.g. after a crash
-      logPending = false;
-      uploadLog(logReason);
-    }
   }
-  LOG("[report] %s %s via %s fix=%d csq=%d heat=%s cell~%luKB wifi~%luKB\n", modeName(mode),
+  LOG("[report] %s %s via %s fix=%d csq=%d heat=%s%s%s cell~%luKB wifi~%luKB (%u bytes)\n", modeName(mode),
       ok ? "ok" : "FAILED", onWifi ? "wifi" : "cell", rtc.lastFixEpoch > 0, net.csq,
-      heatName((Heat)rtc.heat), dataBytesEstimate() / 1024, wifiBytes() / 1024);
+      heatName((Heat)rtc.heat), withAck ? " +ack" : "", withCfg ? " +config" : "",
+      dataBytesEstimate() / 1024, wifiBytes() / 1024, body.length());
   led(ok ? 0 : 40, ok ? 20 : 0, 0);
+  runDeferred(ok);  // may reboot
   return ok;
 }
 
@@ -1063,16 +1276,28 @@ static void verifyNewFirmware() {
 // One check-in for the sleeping modes, then back to sleep (or on into an awake mode if a command
 // changed things).
 static void parkedCheckIn() {
-  if (mode == Mode::Shutdown) addAlert("shutdown");
-  if (mode == Mode::LowBatt && !rtc.lowBattAlerted) addAlert("lowbatt");
-  if (mode != Mode::LowBatt && mode != Mode::Shutdown) rtc.lowBattAlerted = false;
-
   if (!ensureParkedLink()) {
     if (rtc.failStreak < 255) rtc.failStreak++;
     goToSleep(min(intervalFor(mode) ? intervalFor(mode) : CRIT_SLEEP_S, FAILED_CHECKIN_RETRY_S));
   }
   fb.ensureToken();  // after a power-on this also sets the clock
   checkRestoredAge();
+  if (!cfgRev && !cfgChecked) restoreSettings();  // no settings saved (flash erased): look in /config
+
+  // Command first, so this check-in's single report already shows its effect (new settings,
+  // debug mode, fake values) and carries its ack.
+  if (pollCommand()) {
+    expireFakes();
+    updateHeat(false);
+    Mode next = decideMode();
+    if (next != mode) {
+      LOG("[mode] %s -> %s (command)\n", modeName(mode), modeName(next));
+      mode = next;
+    }
+  }
+  if (mode == Mode::Shutdown) addAlert("shutdown");
+  if (rtc.battLow && mode != Mode::Shutdown && !rtc.lowBattAlerted) addAlert("lowbatt");
+  if (!rtc.battLow) rtc.lowBattAlerted = false;
 
   // A7: at home on Wi-Fi the car hasn't moved, so skip the GPS fix. If home Wi-Fi was there last
   // time and isn't now (no ignition), check with GPS; with no fix twice in a row, call it moved.
@@ -1090,7 +1315,7 @@ static void parkedCheckIn() {
   // was taken standing still, so the spot survives a restart and the page can start the next
   // trip there.
   Trip& t = rtc.trip;
-  if (!t.anchorSet && rtc.lastFixEpoch && rtc.speedKmh < 10 && (mode == Mode::Recent || mode == Mode::Parked)) {
+  if (!t.anchorSet && rtc.lastFixEpoch && rtc.speedKmh < 10 && mode == Mode::Parked) {
     t.anchorSet = true;
     t.anchorLat = rtc.lat;
     t.anchorLon = rtc.lon;
@@ -1099,16 +1324,16 @@ static void parkedCheckIn() {
   }
   // At home with no parked spot and no fix since a restart: try GPS once to learn it.
   bool learnSpot = home && !t.anchorSet && rtc.lastFixEpoch == 0 && !rtc.anchorFixTried &&
-                   mode != Mode::LowBatt && mode != Mode::Shutdown;
+                   !rtc.battLow && mode != Mode::Shutdown;
   if (learnSpot) rtc.anchorFixTried = true;
   bool hot = (Heat)rtc.heat != Heat::Ok;
-  bool needFix = (!sensors.hasMotion() && !hot && !home && mode != Mode::LowBatt && mode != Mode::Shutdown) ||
+  bool needFix = (!sensors.hasMotion() && !hot && !home && !rtc.battLow && mode != Mode::Shutdown) ||
                  homeMissing || (rtc.lastFixEpoch == 0 && !home) || learnSpot;  // else at home the saved anchor will do
   bool gotFix = needFix && waitForFix(GNSS_FIX_TIMEOUT_S);
   if (homeMissing) {
     if (gotFix) {
       wifilink::setHomeMisses(0);
-      if (decideMode() == Mode::Moved) wifilink::setLastWasHome(false);  // GPS confirmed a move
+      if (decideMode() == Mode::Moving) wifilink::setLastWasHome(false);  // GPS confirmed a move
     } else {
       uint8_t misses = wifilink::homeMisses() + 1;
       wifilink::setHomeMisses(misses);
@@ -1123,26 +1348,23 @@ static void parkedCheckIn() {
     }
   }
   if (millis() / 1000 > PARKED_AWAKE_LIMIT_S) goToSleep(FAILED_CHECKIN_RETRY_S);
-  if (decideMode() == Mode::Moved) mode = Mode::Moved;  // GPS (or Wi-Fi) says the car moved
+  if (decideMode() == Mode::Moving) mode = Mode::Moving;  // GPS (or Wi-Fi) says the car moved
 
-  bool ok = report(true);
+  bool ok = report(false);  // the command was read above
   if (ok) {
     if (rtc.failStreak >= 3) uploadLog("after failed check-ins");
     rtc.failStreak = 0;
-    runOta();
   } else if (rtc.failStreak < 255) {
     rtc.failStreak++;
   }
-  if (ok && mode == Mode::LowBatt) rtc.lowBattAlerted = true;
+  if (ok && rtc.battLow && mode != Mode::Shutdown) rtc.lowBattAlerted = true;
+  // Slow commands, after the report has acked them.
   if (ok && rtc.fixRequested) {
     rtc.fixRequested = false;
     waitForFix(GNSS_FIX_TIMEOUT_S);
     report(false);
   }
-  // A command (e.g. fakeboard) may have changed the heat state: report it before acting on it.
-  Heat heatBefore = (Heat)rtc.heat;
-  updateHeat(false);
-  if (ok && (Heat)rtc.heat != heatBefore) report(false);
+  if (ok) runOta();  // reboots if it installs
   if (ok) sleepIfCritical();
 
   expireFakes();
@@ -1190,6 +1412,7 @@ void setup() {
   override_ = (Override)prefs.getUChar("override", (uint8_t)Override::Auto);
   parkedIntervalS = prefs.getUInt("pinterval", DEFAULT_PARKED_INTERVAL_S);
   hotAlertC = prefs.getFloat("hotalert", HOT_ALERT_DEFAULT_C);
+  cfgRev = prefs.getUInt("cfgrev", 0);
 
   if (rtc.magic != RTC_MAGIC) {  // power-on: start fresh, then restore what flash kept
     memset(&rtc, 0, sizeof(rtc));
@@ -1197,6 +1420,9 @@ void setup() {
     rtc.lastMode = (uint8_t)Mode::Parked;
     restoreFromFlash();
   }
+  // Any start that isn't a wake from deep sleep (power-on, OTA, reboot, crash): refresh /config,
+  // so it always shows what this firmware is actually using.
+  if (cause == ESP_SLEEP_WAKEUP_UNDEFINED) rtc.cfgUnsent = true;
   rtc.wakes++;
   expireFakes();
 
@@ -1234,8 +1460,8 @@ void setup() {
                                                           : "power-on/reset";
   updateHeat(false);
   mode = decideMode();
-  LOG("\nCarRemoteESP %s, car '%s', wake #%lu (%s), mode %s, override %s, board %.1f C (%s)\n",
-                FW_VERSION, CAR_ID, rtc.wakes, wakeName, modeName(mode), overrideName(override_),
+  LOG("\nCarRemoteESP %s, car '%s', wake #%lu (%s), mode %s (%s), override %s, board %.1f C (%s)\n",
+                FW_VERSION, CAR_ID, rtc.wakes, wakeName, modeName(mode), reasonName(), overrideName(override_),
                 boardC(false), heatName((Heat)rtc.heat));
 
   at.verbose = false;
@@ -1271,7 +1497,7 @@ void loop() {
   expireFakes();
   if (onWifi) useCell();  // awake modes use cellular (and the command stream)
 
-  if (mode == Mode::Moved && digitalRead(PIN_MOTION_INT) == LOW && sensors.motionLatched() && now) {
+  if (mode == Mode::Moving && !ignitionEffective() && digitalRead(PIN_MOTION_INT) == LOW && sensors.motionLatched() && now) {
     rtc.trip.movedUntilEpoch = now + MOVED_TRACK_S;  // still moving: keep tracking
   }
 
@@ -1286,9 +1512,9 @@ void loop() {
     if (!wantStream()) stream.close();
     if (!isAwakeMode(mode)) {
       if (mode == Mode::Shutdown) addAlert("shutdown");
-      if (mode == Mode::LowBatt && !rtc.lowBattAlerted) addAlert("lowbatt");
+      if (rtc.battLow && mode != Mode::Shutdown && !rtc.lowBattAlerted) addAlert("lowbatt");
       // let the page see the new mode before sleeping
-      if (networkUp && report(true) && mode == Mode::LowBatt) rtc.lowBattAlerted = true;
+      if (networkUp && report(true) && rtc.battLow && mode != Mode::Shutdown) rtc.lowBattAlerted = true;
       goToSleep(intervalFor(mode));  // full interval: we just reported
     }
     lastReportMs = 0;
@@ -1297,8 +1523,8 @@ void loop() {
   if (networkUp && wantStream()) {
     String json;
     if (stream.service(CAR_PATH + "/cmd", json)) {
-      if (json.length()) handleCommandJson(json);
-      else pollCommand();
+      bool ran = json.length() ? takeCommand(json, true) : pollCommand();
+      if (ran) runDeferred(sendAckNow());  // ack now; don't wait for the next report
     }
   } else if (stream.healthy()) {
     stream.close();  // e.g. the board got hot while moved

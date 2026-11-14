@@ -49,23 +49,29 @@ code { font-family: var(--mono); font-size: .88em; }
 <header>
   <h1>CR-Z Remote device logic</h1>
   <p class="muted">What the ESP32 board in the car does each time it wakes, how it picks a mode, and when it goes back to sleep. Drawn from the firmware source.</p>
-  <p class="fw">firmware phase2.5-0.9 · firmware/src/app/main.cpp</p>
+  <p class="fw">firmware phase2.5-0.12 · firmware/src/app/main.cpp</p>
 </header>
 
 <section>
-  <h2><span class="n">Modes</span>At a glance</h2>
+  <h2><span class="n">States</span>At a glance</h2>
   <div class="tablewrap"><table>
-    <thead><tr><th>Mode</th><th>When</th><th>Reports</th><th>Between reports</th></tr></thead>
+    <thead><tr><th>State</th><th>When</th><th>Reports</th><th>Between reports</th></tr></thead>
     <tbody>
-      <tr><td><span class="pill driving">driving</span></td><td>Ignition on (or forced from the page)</td><td class="num">every 60 s</td><td>Stays awake. GPS on, cellular, listens for commands live.</td></tr>
-      <tr><td><span class="pill moved">moved</span></td><td>Moved without ignition: GPS moved &gt;150 m or &gt;20 km/h, or home Wi-Fi gone twice with no fix. Lasts 10 min after the last movement.</td><td class="num">every 60 s</td><td>Stays awake, tracking. Listens live unless the board is hot.</td></tr>
-      <tr><td><span class="pill recent">parked_recent</span></td><td>First 30 min after the ignition goes off</td><td class="num">every 5 min</td><td>Deep sleep</td></tr>
-      <tr><td><span class="pill parked">parked</span></td><td>Normal parked state</td><td class="num">every 10 min</td><td>Deep sleep. Interval set from the page (1–60 min); at least 30 min while the board is hot.</td></tr>
-      <tr><td><span class="pill lowbatt">lowbatt</span></td><td>Battery below 3.55 V</td><td class="num">every 60 min</td><td>Deep sleep. One "battery low" alert.</td></tr>
-      <tr><td><span class="pill shutdown">shutdown</span></td><td>Battery below 3.35 V</td><td class="num">once</td><td>Radio off. Wakes on ignition, or every 6 h to see if the battery recovered.</td></tr>
+      <tr><td><span class="pill driving">moving</span></td><td>Ignition on (reason "ignition"), or moved without it (reason "movement"): GPS moved &gt;150 m or &gt;20 km/h, or home Wi-Fi gone twice with no fix. Movement lasts 10 min after the last sign of it.</td><td class="num">every 60 s</td><td>Stays awake. GPS on, cellular, listens for commands live (without ignition, only while the board isn't hot).</td></tr>
+      <tr><td><span class="pill parked">parked</span></td><td>Everything else</td><td class="num">see below</td><td>Deep sleep between check-ins</td></tr>
+      <tr><td><span class="pill shutdown">shutdown</span></td><td>Battery below 3.35 V</td><td class="num">once</td><td>Radio off. Wakes on ignition, or every 6 h to see if the battery recovered, and reports again if it has.</td></tr>
     </tbody>
   </table></div>
-  <p class="muted">Battery limits have 100 mV of hysteresis: once low, it needs 3.65 V to leave lowbatt and 3.45 V to leave shutdown.</p>
+  <div class="tablewrap"><table>
+    <thead><tr><th>Parked reason</th><th>Check-in interval</th></tr></thead>
+    <tbody>
+      <tr><td>normal</td><td class="num">page setting, 10 min default (1–60 min)</td></tr>
+      <tr><td>just parked: first 30 min after a drive</td><td class="num">5 min</td></tr>
+      <tr><td>board hot: 60 °C or more at wake</td><td class="num">at least 30 min</td></tr>
+      <tr><td>low battery: below 3.55 V; one "battery low" alert, movement not tracked</td><td class="num">60 min</td></tr>
+    </tbody>
+  </table></div>
+  <p class="muted">Battery limits have 100 mV of hysteresis: once low, it needs 3.65 V to clear low battery and 3.45 V to leave shutdown.</p>
 </section>
 
 <section>
@@ -90,7 +96,7 @@ flowchart TD
   CF -->|yes| SD
   NEW -->|no| SD{Shutdown already reported?}
   SD -->|yes| ZZ2[Sleep until ignition or 6 h]
-  SD -->|no| AW{Driving or moved?}
+  SD -->|no| AW{Moving?}
   AW -->|yes| LOOP[[Awake loop, see 4]]
   AW -->|no| PC[[Parked check-in, see 3]]
   </pre></div>
@@ -101,19 +107,17 @@ flowchart TD
   <p>Checked in this order; the first match wins. Runs at every wake and on every pass of the awake loop.</p>
   <div class="chart"><pre class="mermaid">
 flowchart TD
-  A{Page set mode to 'driving'?} -->|yes| D([driving])
-  A -->|no| B{Mode 'auto' and ignition on?}
-  B -->|yes| D
-  B -->|no| C{Battery below 3.35 V?}
+  A{Ignition on?} -->|yes| D([moving: ignition])
+  A -->|no| C{Battery below 3.35 V?}
   C -->|yes| S([shutdown])
   C -->|no| L{Battery below 3.55 V?}
-  L -->|yes| LB([lowbatt])
+  L -->|yes| LB([parked: low battery])
   L -->|no| M{Movement in the last 10 min?}
-  M -->|yes| MV([moved])
-  M -->|no| R{Ignition went off under 30 min ago?}
-  R -->|yes| RC([parked_recent])
-  R -->|no| P([parked])
+  M -->|yes| MV([moving: movement])
+  M -->|no| P([parked])
   </pre></div>
+  <p class="muted">Parked then picks its check-in interval from the reason table above.</p>
+  <p class="muted">The page's ignition setting only overrides the ignition input: <code>auto</code> uses the real ignition wire, <code>on</code> treats the ignition as on, and <code>off</code> treats it as off (the ignition also stops waking the board). Every other check runs as normal.</p>
 </section>
 
 <section>
@@ -126,44 +130,47 @@ flowchart TD
   LINK -->|no| CELL[Attach to cellular, up to 60 s]
   CELL --> CU{Connected?}
   CU -->|no| F2[Sleep 2 min and retry]
-  CU -->|yes| HOME
-  WF --> HOME{On home Wi-Fi?}
+  CU -->|yes| CMD
+  WF --> CMD[Read the command; run its quick part now]
+  CMD --> HOME{On home Wi-Fi?}
   HOME -->|yes| SPOT{Parked spot saved?}
   SPOT -->|yes| REP
   SPOT -->|no, first try since restart| GPS
   HOME -->|no| MISS{Home Wi-Fi was there last time, ignition off?}
   MISS -->|yes| GPS2[GPS fix, up to 45 s] --> G2{Fix?}
-  G2 -->|no, 2nd time in a row| MW[Alert 'moved_wifi', mode moved] --> REP
+  G2 -->|no, 2nd time in a row| MW[Alert 'moved_wifi', state moving] --> REP
   G2 -->|no, 1st time| REP
   G2 -->|yes| MOVE
   MISS -->|no| GPS[GPS fix, up to 45 s]
   GPS --> MOVE{More than 150 m from parked spot, or over 20 km/h?}
-  MOVE -->|yes| MG[Alert 'moved_gps', mode moved] --> REP
+  MOVE -->|yes| MG[Alert 'moved_gps', state moving] --> REP
   MOVE -->|no| REP
-  REP[Report: status, history point, alerts; pick up any command] --> OK{Report sent?}
+  REP[One write: status, history, alerts, plus the command's ack and settings if changed] --> OK{Report sent?}
   OK -->|no| F2
-  OK -->|yes| OTA{Firmware update requested and on Wi-Fi?}
+  OK -->|yes| SLOW[Slow command work: diag, log, Wi-Fi scan, locate; reboot or crash if asked]
+  SLOW --> OTA{Firmware update requested and on Wi-Fi?}
   OTA -->|yes| UPD[Download, install, restart]
   OTA -->|no| HOT{Board critically hot, 70 °C or more?}
   HOT -->|yes| ZH[Radio off, sleep 1 h]
-  HOT -->|no| NX{Mode now driving or moved?}
+  HOT -->|no| NX{State now moving?}
   NX -->|yes| LOOP[[Awake loop, see 4]]
   NX -->|no| ZZ[[Sleep, see 5]]
   </pre></div>
   <ul class="muted">
     <li>Away from home Wi-Fi with no motion sensor fitted, every check-in takes a GPS fix. That is how a tow or theft shows up.</li>
-    <li>A page command (ping, interval, mode, locate, OTA and so on) waits for the next check-in, because the board is asleep in between.</li>
+    <li>A page command waits for the next check-in, because the board is asleep in between. It's read first, so the report from the same check-in already shows its effect.</li>
+    <li>If the report fails, the ack and settings are kept and go out with the next report that succeeds.</li>
   </ul>
 </section>
 
 <section>
-  <h2><span class="n">4</span>Awake loop: driving and moved</h2>
+  <h2><span class="n">4</span>Awake loop: moving</h2>
   <p>Runs continuously while the car is in use. Commands from the page arrive within seconds over the live stream.</p>
   <div class="chart"><pre class="mermaid">
 flowchart TD
-  T([Each pass]) --> MC{Mode changed?}
-  MC -->|to parked, recent, lowbatt or shutdown| PK[Record time parked, send a final report] --> ZZ[[Sleep, see 5]]
-  MC -->|no| ST[Service the command stream]
+  T([Each pass]) --> MC{State changed?}
+  MC -->|to parked or shutdown| PK[Record time parked, send a final report] --> ZZ[[Sleep, see 5]]
+  MC -->|no| ST[Service the command stream; a new command is acked straight away]
   ST --> DUE{60 s since last report?}
   DUE -->|no| T
   DUE -->|yes| RP[Report over cellular] --> OK{Sent?}
@@ -175,7 +182,7 @@ flowchart TD
   RS --> RT[Retry in 20 s] --> T
   WIFI --> RT
   </pre></div>
-  <p class="muted">While moved, any new movement extends the 10-minute window. When it runs out, the mode drops to parked_recent and the board sleeps.</p>
+  <p class="muted">Moving without ignition, any new movement extends the 10-minute window. When it runs out, or the ignition goes off, the board parks ("just parked") and sleeps.</p>
 </section>
 
 <section>
@@ -204,5 +211,41 @@ flowchart TD
     <div class="led"><span class="dot" style="background:var(--off)"></span>Off: asleep</div>
   </div>
   <p class="muted">While awake the light keeps the colour of the last report, so a long red stretch while driving means reports are failing.</p>
+</section>
+
+<section>
+  <h2><span class="n">Cmds</span>Commands and settings</h2>
+  <p>One command slot (<code>/cmd</code>): the board runs the newest command once (by its <code>seq</code>) and answers in <code>/ack</code>. A new command sent before the board picks up the last one replaces it; the page asks first. Settings changes are combined into one command.</p>
+  <p>Settings live on the board, which is the source of truth. It mirrors the full set to <code>/config</code> with a revision number whenever they change and after every power-on. After a flash erase it restores them from <code>/config</code>.</p>
+  <table>
+    <thead><tr><th>Action</th><th>Kind</th><th>What happens</th></tr></thead>
+    <tbody>
+      <tr><td><code>config</code></td><td>quick</td><td>Check-in interval, ignition (auto / on / off), cabin heat alert. All or nothing.</td></tr>
+      <tr><td><code>ping</code></td><td>quick</td><td>Answers "pong".</td></tr>
+      <tr><td><code>debug</code> on / off</td><td>quick</td><td>Debug mode for 60 min.</td></tr>
+      <tr><td><code>loglevel</code></td><td>quick</td><td>info or debug, until power loss.</td></tr>
+      <tr><td><code>resetdata</code></td><td>quick</td><td>Zeroes the data counter.</td></tr>
+      <tr><td><code>fakebatt</code>, <code>fakeboard</code>, <code>fakemove</code></td><td>quick</td><td>Debug mode only. Expire after 60 min.</td></tr>
+      <tr><td><code>diag</code></td><td>slow</td><td>Ack, then writes <code>/diag</code>.</td></tr>
+      <tr><td><code>log</code></td><td>slow</td><td>Ack, then writes <code>/log</code>.</td></tr>
+      <tr><td><code>wifiscan</code></td><td>slow</td><td>Ack, then writes <code>/wifiscan</code>.</td></tr>
+      <tr><td><code>locate</code></td><td>slow</td><td>Ack, GPS fix (up to 45 s), second report. Refused in shutdown.</td></tr>
+      <tr><td><code>ota</code></td><td>slow</td><td>Ack, download, install, restart; <code>/otaStatus</code>. Refused on low battery.</td></tr>
+      <tr><td><code>reboot</code></td><td>slow</td><td>Ack, then restarts.</td></tr>
+      <tr><td><code>crash</code></td><td>slow</td><td>Debug mode only. Ack, then crashes on purpose.</td></tr>
+      <tr><td><code>lock</code>, <code>unlock</code></td><td>quick</td><td>Refused until Phase 4 (signed commands).</td></tr>
+    </tbody>
+  </table>
+  <p class="muted">Quick: runs before the report, so the report shows its effect. Slow: the report acks it, then the work runs. <code>interval</code>, <code>mode</code> and <code>hotalert</code> from older pages still work and become <code>config</code>.</p>
+</section>
+
+<section>
+  <h2><span class="n">Debug</span>Debug mode</h2>
+  <p>Switched on from the page's Debug section. It turns itself off after 60 minutes, at a power loss, or from the page. While it's on:</p>
+  <ul>
+    <li>The test commands work: <code>fakebatt</code>, <code>fakeboard</code>, <code>fakemove</code> and <code>crash</code>. Outside debug mode the board refuses them.</li>
+    <li>The log records detailed (debug-level) lines.</li>
+  </ul>
+  <p class="muted">Turning it off clears any fake values straight away. Debug mode doesn't change the states or intervals.</p>
 </section>
 </div>

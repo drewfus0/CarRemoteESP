@@ -16,6 +16,7 @@ const carPath = `cars/${carId}`;
 let status = null;
 let lastCmd = null;
 let lastAck = null;
+let config = null;  // the device's settings, mirrored by firmware 0.12+ (null before)
 let listeners = [];
 
 // --- Map -------------------------------------------------------------------
@@ -46,7 +47,7 @@ let centred = false;
 // A trip is a run of driving/moved points; a gap over TRIP_GAP_S or a parked point ends it.
 const TRIP_GAP_S = 15 * 60;
 const PARKED_LINK_S = 3 * 3600;  // a parked check-in this recent marks where the trip began
-const MOVING = new Set(["driving", "moved"]);
+const MOVING = new Set(["moving", "driving", "moved"]);
 const TRIP_COLOURS = ["#2563eb", "#db2777", "#059669", "#d97706", "#7c3aed", "#0891b2"];
 let trips = [];
 let selectedTrip = null;  // index into trips, or null for all
@@ -236,10 +237,21 @@ function setText(id, text, cls) {
   if (cls) el.classList.add(cls);
 }
 
+// Firmware 0.11+ has three states (moving, parked, shutdown) plus a reason; older firmware sent
+// the six old mode names, still handled here and in the history.
 const MODE_LABELS = {
-  driving: "Driving", moved: "Moved!", parked_recent: "Just parked", parked: "Parked",
-  low_batt: "Low battery", shutdown: "Shut down",
+  moving: "Moving", parked: "Parked", shutdown: "Shut down",
+  driving: "Driving", moved: "Moved!", parked_recent: "Just parked", low_batt: "Low battery",
 };
+const isMoving = (m) => m === "moving" || m === "driving" || m === "moved";
+function modeLabel(s) {
+  if (s.mode === "moving") return s.reason === "movement" ? "Moved!" : "Driving";
+  return MODE_LABELS[s.mode] || s.mode || "–";
+}
+function modeWarn(s) {
+  return s.mode === "shutdown" || s.mode === "moved" || s.mode === "low_batt" ||
+    (s.mode === "moving" && s.reason === "movement") || s.reason === "low battery";
+}
 
 function renderLastSeen() {
   if (!status?.ts) return;
@@ -265,13 +277,14 @@ function renderStatus() {
   const s = status;
   if (!s) return;
   renderLastSeen();
-  const m = s.mode || "–";
-  setText("mode", MODE_LABELS[m] || m, m === "moved" || m === "low_batt" || m === "shutdown" ? "warn" : null);
+  setText("mode", modeLabel(s), modeWarn(s) ? "warn" : null);
   $("modeSub").textContent = [
-    s.override && s.override !== "auto" ? `forced ${s.override}` : "auto",
+    s.reason && s.mode === "parked" && s.reason !== "normal" ? s.reason : "",
+    ignitionSetting() === "on" ? "ignition forced on" : ignitionSetting() === "off" ? "ignition forced off" : "",
     s.ign ? "ignition on" : "",
-    m === "driving" || m === "moved" ? (s.stream ? "live commands" : "no live link") : "",
+    isMoving(s.mode) ? (s.stream ? "live commands" : "no live link") : "",
   ].filter(Boolean).join(" · ");
+  renderDebug();
   const fake = s.fake;
   $("fakeBanner").hidden = !fake;
   if (fake) {
@@ -281,7 +294,6 @@ function renderStatus() {
     $("fakeBanner").textContent = `TEST VALUES ACTIVE: ${parts.join(", ")}` +
       (fake.until ? ` (until ${new Date(fake.until * 1000).toLocaleTimeString()})` : "");
   }
-  if (s.hotAlertC != null && document.activeElement !== $("hotAlert")) $("hotAlert").value = s.hotAlertC;
   if (s.cabinC != null) {
     $("tempLabel").textContent = "Cabin";
     const c = Number(s.cabinC);
@@ -321,13 +333,59 @@ function renderStatus() {
   }
   $("dataSub").textContent = (s.wifiKB ? `+ ${s.wifiKB >= 1024 ? (s.wifiKB / 1024).toFixed(1) + " MB" : s.wifiKB + " KB"} on Wi-Fi · ` : "") +
     (s.dataSince ? `since ${new Date(s.dataSince * 1000).toLocaleDateString()}` : "since power-on");
-  if (s.parkedIntervalS) $("interval").value = String(s.parkedIntervalS);
-  if (s.override) $("modeSel").value = s.override;
   if (s.logLevel) $("logLevel").value = s.logLevel;
+  renderSettings();
   renderOta();
 }
 
+// --- Settings ------------------------------------------------------------------
+// Firmware 0.12+ keeps its settings in /config (it's the source of truth) and takes changes in a
+// "config" command. Older firmware reported them in status and took one command per setting.
+const IGN_FROM_OLD = { auto: "auto", driving: "on", parked: "off" };
+
+function ignitionSetting() {
+  return config?.ignition ?? IGN_FROM_OLD[status?.override] ?? "auto";
+}
+
+function cmdWaiting() {
+  return lastCmd && !(lastAck && lastAck.seq === lastCmd.seq) ? lastCmd : null;
+}
+
+// Settings sent but not yet applied by the device.
+function pendingSettings() {
+  const c = cmdWaiting();
+  return c?.action === "config" ? c.config || {} : {};
+}
+
+function renderSettings() {
+  const cur = {
+    intervalS: config?.intervalS ?? status?.parkedIntervalS,
+    ignition: ignitionSetting(),
+    hotAlertC: config?.hotAlertC ?? status?.hotAlertC,
+  };
+  const pend = pendingSettings();
+  const show = { ...cur, ...pend };
+  if (show.intervalS != null && document.activeElement !== $("interval")) $("interval").value = String(show.intervalS);
+  if (document.activeElement !== $("modeSel")) $("modeSel").value = show.ignition;
+  if (show.hotAlertC != null && document.activeElement !== $("hotAlert")) $("hotAlert").value = show.hotAlertC;
+  const fmt = { intervalS: (v) => `check-in ${v / 60} min`, ignition: (v) => `ignition ${v}`, hotAlertC: (v) => (v ? `heat alert ${v} °C` : "heat alert off") };
+  const waiting = Object.keys(pend).filter((k) => fmt[k]).map((k) => fmt[k](pend[k]));
+  $("settingsState").textContent = waiting.length
+    ? `Waiting for the device: ${waiting.join(", ")}.`
+    : config ? `Settings revision ${config.rev}${config.ts ? `, confirmed ${ago(config.ts)}` : ""}.` : "";
+}
+
+function sendSetting(key, value) {
+  if (!config) {  // firmware before 0.12
+    const old = { intervalS: ["interval", value], ignition: ["mode", { on: "driving", off: "parked" }[value] ?? value], hotAlertC: ["hotalert", value] }[key];
+    return sendCommand(old[0], { value: old[1] });
+  }
+  // Settings still waiting are merged in, so changing two before the next check-in sends both.
+  sendCommand("config", { cfgRev: config.rev ?? 0, config: { ...pendingSettings(), [key]: value } });
+}
+
 function renderCmd() {
+  renderSettings();
   if (!lastCmd) { $("cmdState").textContent = ""; return; }
   if (lastAck && lastAck.seq === lastCmd.seq) {
     $("cmdState").innerHTML = "";
@@ -337,7 +395,7 @@ function renderCmd() {
     const took = lastCmd.issuedAt && lastAck.ts ? `, took ${Math.max(0, Math.round((lastAck.ts - lastCmd.issuedAt) / 1000))} s` : "";
     $("cmdState").append(span, document.createTextNode(` (${ago(lastAck.ts)}${took}${lastAck.via ? ` via ${lastAck.via}` : ""})`));
   } else {
-    $("cmdState").textContent = (status?.mode === "driving" || status?.mode === "moved") && status?.stream
+    $("cmdState").textContent = isMoving(status?.mode) && status?.stream
       ? `“${lastCmd.action}” sent; waiting for the device…`
       : `“${lastCmd.action}” queued; the device picks it up at its next check-in.`;
   }
@@ -419,6 +477,7 @@ function startListening() {
   }, denied);
   listen(ref(db, `${carPath}/cmd`), (snap) => { lastCmd = snap.val(); renderCmd(); });
   listen(ref(db, `${carPath}/ack`), (snap) => { lastAck = snap.val(); renderCmd(); });
+  listen(ref(db, `${carPath}/config`), (snap) => { config = snap.val(); renderStatus(); });
   listen(ref(db, `${carPath}/log`), (snap) => {
     const l = snap.val();
     $("logOut").hidden = !l;
@@ -469,8 +528,15 @@ function stopListening() {
   listeners = [];
 }
 
+// The device runs one command per check-in while parked; a new one replaces any still waiting.
+// (Settings merge instead; see sendSetting.)
 async function sendCommand(action, extra = {}) {
-  const cmd = { seq: Date.now(), action, issuedAt: serverTimestamp(), ...extra };
+  const w = cmdWaiting();
+  if (w && !(w.action === "config" && action === "config") &&
+      !confirm(`“${w.action}” hasn't reached the device yet. Replace it with “${action}”?`)) return;
+  // seq must keep rising even if this phone's clock is behind the device's last command.
+  const seq = Math.max(Date.now(), (lastCmd?.seq ?? 0) + 1, (lastAck?.seq ?? 0) + 1);
+  const cmd = { seq, action, issuedAt: serverTimestamp(), ...extra };
   try {
     await set(ref(db, `${carPath}/cmd`), cmd);
   } catch (e) {
@@ -481,9 +547,9 @@ async function sendCommand(action, extra = {}) {
 $("allTrips").onclick = () => selectTrip(null);
 $("ping").onclick = () => sendCommand("ping");
 $("locate").onclick = () => sendCommand("locate");
-$("setInterval").onclick = () => sendCommand("interval", { value: Number($("interval").value) });
-$("setMode").onclick = () => sendCommand("mode", { value: $("modeSel").value });
-$("setHotAlert").onclick = () => sendCommand("hotalert", { value: Number($("hotAlert").value) });
+$("setInterval").onclick = () => sendSetting("intervalS", Number($("interval").value));
+$("setMode").onclick = () => sendSetting("ignition", $("modeSel").value);
+$("setHotAlert").onclick = () => sendSetting("hotAlertC", Number($("hotAlert").value));
 $("diagBtn").onclick = () => sendCommand("diag");
 $("rebootBtn").onclick = () => confirm("Reboot the device at its next check-in?") && sendCommand("reboot");
 $("fakeMoveBtn").onclick = () => sendCommand("fakemove");
@@ -492,7 +558,22 @@ $("setFakeBatt").onclick = () => sendCommand("fakebatt", { value: Number($("fake
 $("setFakeBoard").onclick = () => sendCommand("fakeboard", { value: Number($("fakeBoard").value) });
 $("logBtn").onclick = () => sendCommand("log");
 $("setLogLevel").onclick = () => sendCommand("loglevel", { value: $("logLevel").value });
-$("crashBtn").onclick = () => confirm("Crash the device on purpose (test build only)?") && sendCommand("crash");
+$("crashBtn").onclick = () => confirm("Crash the device on purpose?") && sendCommand("crash");
+$("debugOn").onclick = () => sendCommand("debug", { value: "on" });
+$("debugOff").onclick = () => sendCommand("debug", { value: "off" });
+
+// Debug mode (firmware 0.11+): the test tools only work while it's on; it ends by itself after 60 min.
+function renderDebug() {
+  const until = status?.debugUntil ? status.debugUntil * 1000 : 0;
+  const on = until > Date.now();
+  $("debugState").textContent = on
+    ? `Debug mode on until ${new Date(until).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}. Test tools are enabled and the log is detailed.`
+    : "Debug mode is off. Turn it on to use the test tools; it switches itself off after 60 minutes.";
+  $("debugState").className = on ? "warn" : "muted";
+  $("debugOn").hidden = on;
+  $("debugOff").hidden = !on;
+  for (const id of ["fakeMoveBtn", "setFakeBatt", "setFakeBoard", "crashBtn"]) $(id).disabled = !on;
+}
 $("wifiScanBtn").onclick = () => sendCommand("wifiscan");
 $("otaBtn").onclick = () => {
   const m = otaManifest;

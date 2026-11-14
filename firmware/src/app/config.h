@@ -9,18 +9,16 @@
 #define SECRETS_CONFIGURED 0
 #endif
 
-#define FW_VERSION "phase2.5-0.10"
+#define FW_VERSION "phase2.5-0.12"
 
-// Operating modes (DESIGN.md 3.2)
-//   DRIVING        ignition on (or forced): awake, GNSS on, report every 60 s, commands via stream
-//   MOVED          parked, motion detected: awake, GNSS on, report every 60 s for 10 min
-//   PARKED_RECENT  first 30 min after ignition off: deep sleep, check in every 5 min
-//   PARKED         deep sleep, check in every `interval` (default 10 min), GNSS only if no motion
-//                  sensor is fitted
-//   LOW_BATT       cell below 3.55 V: deep sleep, check in hourly
-//   SHUTDOWN       cell below 3.35 V: radio off, wake only on ignition
-constexpr uint32_t DRIVING_REPORT_S = 60;
-constexpr uint32_t MOVED_REPORT_S = 60;
+// States
+//   MOVING    ignition on (page "driving" counts as on), or moved without it (until 10 min after
+//             the last movement): awake, GNSS on, report every 60 s, commands via stream
+//   PARKED    deep sleep between check-ins. Interval: the page setting (default 10 min);
+//             5 min for the first 30 min after a drive; at least 30 min while the board is hot;
+//             hourly (plus a "battery low" alert) below 3.55 V
+//   SHUTDOWN  cell below 3.35 V: radio off, wake on ignition or every 6 h
+constexpr uint32_t MOVING_REPORT_S = 60;     // moving (ignition on, or moved without it)
 constexpr uint32_t MOVED_TRACK_S = 600;
 constexpr uint32_t RECENT_WINDOW_S = 1800;
 constexpr uint32_t RECENT_INTERVAL_S = 300;
@@ -60,6 +58,7 @@ constexpr uint32_t HOT_MIN_INTERVAL_S = 1800;     // parked interval while hot
 constexpr uint32_t CRIT_SLEEP_S = 3600;
 constexpr uint32_t SHUTDOWN_RECHECK_S = 6 * 3600;  // shutdown: check the cell (no network) this often
 constexpr uint32_t FAKE_TTL_S = 3600;             // debug fake values expire after this
+constexpr uint32_t DEBUG_TTL_S = 3600;            // debug mode switches itself off after this
 constexpr uint32_t STATE_STALE_S = 7 * 86400;     // restored trip state older than this is dropped
 constexpr uint32_t COUNTER_SAVE_S = 3600;         // data counters saved to flash at most hourly
 constexpr uint32_t LED_FLASH_MS = 300;            // result flash before sleep
