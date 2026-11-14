@@ -3,6 +3,7 @@
 #include <ArduinoJson.h>
 
 #include "config.h"
+#include "google_roots.h"
 #include "log.h"
 
 static constexpr uint32_t STREAM_IDLE_TIMEOUT_MS = 90000;
@@ -21,12 +22,69 @@ static String headerValue(const String& headers, const char* name) {
   return v;
 }
 
+// ---------------------------------------------------------------------------
+// Wi-Fi link
+
+bool WifiStreamLink::connect(const char* host) {
+  close();
+  client_.setCACert(GOOGLE_ROOTS_PEM);
+  client_.setHandshakeTimeout(20);  // seconds
+  open_ = client_.connect(host, 443);
+  if (!open_) {
+    char err[100] = "";
+    client_.lastError(err, sizeof(err));
+    LOG("[stream] Wi-Fi TLS to %s failed: %s\n", host, err);
+    return false;
+  }
+  counter_.opens++;
+  return true;
+}
+
+bool WifiStreamLink::send(const String& data) {
+  size_t n = client_.write((const uint8_t*)data.c_str(), data.length());
+  counter_.bytesSent += n;
+  return n == data.length();
+}
+
+void WifiStreamLink::poll(uint32_t timeoutMs) {
+  uint32_t deadline = millis() + timeoutMs;
+  do {
+    int a;
+    while ((a = client_.available()) > 0) {
+      uint8_t buf[512];
+      int r = client_.read(buf, min(a, (int)sizeof(buf)));
+      if (r <= 0) break;
+      rx_.concat((const char*)buf, r);
+    }
+    if (!timeoutMs) break;
+    delay(5);
+  } while ((int32_t)(deadline - millis()) > 0);
+}
+
+void WifiStreamLink::close() {
+  client_.stop();
+  open_ = false;
+  rx_ = "";
+}
+
+// ---------------------------------------------------------------------------
+// Stream
+
+void CommandStream::setLink(StreamLink& link) {
+  if (&link == link_) return;
+  close();
+  link_ = &link;
+  host_ = "";
+  nextAttemptMs_ = 0;
+  failures_ = 0;
+}
+
 bool CommandStream::healthy() const {
-  return open_ && tls_.connected() && millis() - lastActivityMs_ < STREAM_IDLE_TIMEOUT_MS;
+  return open_ && link_->connected() && millis() - lastActivityMs_ < STREAM_IDLE_TIMEOUT_MS;
 }
 
 void CommandStream::close() {
-  if (open_) tls_.close();
+  if (open_) link_->close();
   open_ = false;
   text_ = "";
 }
@@ -39,13 +97,13 @@ bool CommandStream::open(const String& path) {
   }
   for (int hop = 0; hop < 2; hop++) {  // follow at most one redirect
     const char* host = host_.length() ? host_.c_str() : FIREBASE_DB_HOST;
-    if (!tls_.connect(host)) {
+    if (!link_->connect(host)) {
       LOG("[stream] connect failed\n");
       return false;
     }
     String req = "GET " + path + ".json?auth=" + fb_.idToken() + " HTTP/1.1\r\nHost: " + host +
                  "\r\nUser-Agent: CarRemoteESP\r\nAccept: text/event-stream\r\n\r\n";
-    if (!tls_.send(req)) {
+    if (!link_->send(req)) {
       LOG("[stream] send failed\n");
       return false;
     }
@@ -53,17 +111,17 @@ bool CommandStream::open(const String& path) {
     // Wait for the response headers.
     uint32_t deadline = millis() + 20000;
     int hdrEnd = -1;
-    while (hdrEnd < 0 && (int32_t)(deadline - millis()) > 0 && tls_.connected()) {
-      tls_.poll(20);
-      hdrEnd = tls_.rx().indexOf("\r\n\r\n");
+    while (hdrEnd < 0 && (int32_t)(deadline - millis()) > 0 && link_->connected()) {
+      link_->poll(20);
+      hdrEnd = link_->rx().indexOf("\r\n\r\n");
     }
     if (hdrEnd < 0) {
-      LOG("[stream] no response headers (connected=%d, %u bytes)\n", tls_.connected(), tls_.rx().length());
+      LOG("[stream] no response headers (connected=%d, %u bytes)\n", link_->connected(), link_->rx().length());
       return false;
     }
-    String headers = tls_.rx().substring(0, hdrEnd);
-    tls_.rx().remove(0, hdrEnd + 4);
-    tls_.bytesRecv += hdrEnd + 4;
+    String headers = link_->rx().substring(0, hdrEnd);
+    link_->rx().remove(0, hdrEnd + 4);
+    link_->countRecv(hdrEnd + 4);
     int status = headers.substring(9, 12).toInt();
 
     if (status == 307 || status == 302 || status == 301) {
@@ -77,7 +135,7 @@ bool CommandStream::open(const String& path) {
     if (status == 401) fb_.invalidateToken();
     if (status != 200) {
       LOG("[stream] HTTP %d\n", status);
-      tls_.close();
+      link_->close();
       return false;
     }
     chunked_ = headerValue(headers, "Transfer-Encoding").equalsIgnoreCase("chunked");
@@ -85,7 +143,7 @@ bool CommandStream::open(const String& path) {
     text_ = "";
     open_ = true;
     lastActivityMs_ = millis();
-    LOG("[stream] open%s\n", chunked_ ? " (chunked)" : "");
+    LOG("[stream] open over %s%s\n", link_->name(), chunked_ ? " (chunked)" : "");
     return true;
   }
   return false;
@@ -93,7 +151,8 @@ bool CommandStream::open(const String& path) {
 
 // Moves bytes from the TLS buffer into text_, removing chunked framing if present.
 void CommandStream::decodeBody() {
-  String& raw = tls_.rx();
+  link_->poll(0);
+  String& raw = link_->rx();
   size_t before = raw.length();
   if (!before) return;
   if (!chunked_) {
@@ -119,7 +178,7 @@ void CommandStream::decodeBody() {
       chunkLeft_ -= take;
     }
   }
-  tls_.bytesRecv += before - raw.length();
+  link_->countRecv(before - raw.length());
 }
 
 // Parses complete events ("event: X\ndata: Y\n\n"). Sets `changed` if the value changed.
@@ -175,7 +234,7 @@ bool CommandStream::service(const String& path, String& json) {
   bool changed = false;
   decodeBody();
   bool ok = parseEvents(json, changed);
-  if (!ok || !tls_.connected() || !open_ || millis() - lastActivityMs_ > STREAM_IDLE_TIMEOUT_MS) {
+  if (!ok || !link_->connected() || !open_ || millis() - lastActivityMs_ > STREAM_IDLE_TIMEOUT_MS) {
     LOG("[stream] closed; will reopen\n");
     close();
     nextAttemptMs_ = millis() + 2000;

@@ -90,6 +90,13 @@ bool Sensors::readBattery(int& mv, float& pct) {
   return mv > 2500;  // below this there is no cell (or the battery switch is off)
 }
 
+bool Sensors::readCrate(float& pctPerHour) {
+  uint16_t v;
+  if (!gauge_ || !gaugeRead16(0x16, v)) return false;
+  pctPerHour = (int16_t)v * 0.208f;
+  return true;
+}
+
 bool Sensors::bmeBegin(uint8_t addr) {
   uint8_t id;
   if (!read8(addr, 0xD0, id) || (id != 0x58 && id != 0x60)) return false;

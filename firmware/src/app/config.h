@@ -9,7 +9,7 @@
 #define SECRETS_CONFIGURED 0
 #endif
 
-#define FW_VERSION "phase2.5-0.12"
+#define FW_VERSION "phase2.5-0.14"
 
 // States
 //   MOVING    ignition on (page "driving" counts as on), or moved without it (until 10 min after
@@ -59,6 +59,16 @@ constexpr uint32_t CRIT_SLEEP_S = 3600;
 constexpr uint32_t SHUTDOWN_RECHECK_S = 6 * 3600;  // shutdown: check the cell (no network) this often
 constexpr uint32_t FAKE_TTL_S = 3600;             // debug fake values expire after this
 constexpr uint32_t DEBUG_TTL_S = 3600;            // debug mode switches itself off after this
+// Debug mode on external power (USB or car 5 V): faster check-ins, and on Wi-Fi a "live" fake
+// sleep that stays awake with a command stream instead of deep sleeping.
+constexpr int EXT_POWER_MV = 4150;               // cell held at/above this and not discharging...
+constexpr float EXT_POWER_CRATE = -0.6f;         // ...(CRATE above this, %/h) = external power
+constexpr float CHARGING_CRATE = 0.5f;           // CRATE above this = charging, so external power
+constexpr uint32_t DEBUG_FAST_INTERVAL_S = 60;   // parked check-ins on external power, Wi-Fi
+constexpr uint32_t DEBUG_FAST_CELL_INTERVAL_S = 180;  // same, on cellular (data costs)
+constexpr uint32_t LIVE_INTERVAL_S = 30;         // live (fake sleep): full check-in this often
+constexpr float LIVE_MIN_SOC = 90.0f;            // live needs the cell at least this full
+constexpr uint32_t LIVE_LOG_S = 15;              // live: upload the log this often if it grew
 constexpr uint32_t STATE_STALE_S = 7 * 86400;     // restored trip state older than this is dropped
 constexpr uint32_t COUNTER_SAVE_S = 3600;         // data counters saved to flash at most hourly
 constexpr uint32_t LED_FLASH_MS = 300;            // result flash before sleep

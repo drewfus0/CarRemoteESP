@@ -307,7 +307,11 @@ function renderStatus() {
   if (s.battMv != null) {
     const v = s.battMv / 1000;
     setText("batt", `${v.toFixed(2)} V`, v > 3.7 ? "ok" : v > 3.5 ? "warn" : "bad");
-    $("battSub").textContent = s.battPct != null ? `${Math.round(s.battPct)} %` : "";
+    const crate = s.crate != null ? Number(s.crate) : null;
+    $("battSub").textContent = [
+      s.battPct != null ? `${Math.round(s.battPct)} %` : "",
+      s.extPower ? (crate > 0.5 ? `charging +${crate.toFixed(1)} %/h` : "on external power") : crate != null && crate < -0.5 ? `${crate.toFixed(1)} %/h` : "",
+    ].filter(Boolean).join(" · ");
   }
   if (s.net === "wifi") {
     const r = s.wifiRssi ?? -100;
@@ -395,7 +399,7 @@ function renderCmd() {
     const took = lastCmd.issuedAt && lastAck.ts ? `, took ${Math.max(0, Math.round((lastAck.ts - lastCmd.issuedAt) / 1000))} s` : "";
     $("cmdState").append(span, document.createTextNode(` (${ago(lastAck.ts)}${took}${lastAck.via ? ` via ${lastAck.via}` : ""})`));
   } else {
-    $("cmdState").textContent = isMoving(status?.mode) && status?.stream
+    $("cmdState").textContent = (isMoving(status?.mode) && status?.stream) || status?.live
       ? `“${lastCmd.action}” sent; waiting for the device…`
       : `“${lastCmd.action}” queued; the device picks it up at its next check-in.`;
   }
@@ -569,6 +573,12 @@ function renderDebug() {
   $("debugState").textContent = on
     ? `Debug mode on until ${new Date(until).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}. Test tools are enabled and the log is detailed.`
     : "Debug mode is off. Turn it on to use the test tools; it switches itself off after 60 minutes.";
+  if (on && status?.live) {
+    $("debugState").textContent += " Live: the device stays awake on Wi-Fi between check-ins, so commands arrive within seconds.";
+  } else if (on && status?.liveWhy) {
+    $("debugState").textContent += ` Not live (${status.liveWhy})` +
+      (status.extPower ? "; check-ins are faster while on external power." : ". Live needs external power, battery over 90 % and Wi-Fi.");
+  }
   $("debugState").className = on ? "warn" : "muted";
   $("debugOn").hidden = on;
   $("debugOff").hidden = !on;

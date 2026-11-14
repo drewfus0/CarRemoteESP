@@ -49,7 +49,7 @@ code { font-family: var(--mono); font-size: .88em; }
 <header>
   <h1>CR-Z Remote device logic</h1>
   <p class="muted">What the ESP32 board in the car does each time it wakes, how it picks a mode, and when it goes back to sleep. Drawn from the firmware source.</p>
-  <p class="fw">firmware phase2.5-0.12 · firmware/src/app/main.cpp</p>
+  <p class="fw">firmware phase2.5-0.14 · firmware/src/app/main.cpp</p>
 </header>
 
 <section>
@@ -189,7 +189,13 @@ flowchart TD
   <h2><span class="n">5</span>Going to sleep</h2>
   <div class="chart"><pre class="mermaid">
 flowchart TD
-  Z([Sleep]) --> C[Close connections, GPS off]
+  Z([Sleep]) --> LV{Debug mode, external power, battery 90 %+, Wi-Fi, parked?}
+  LV -->|yes| FS[Live: stay awake on Wi-Fi, command stream open, log uploads]
+  FS --> FE{What happened?}
+  FE -->|command| ACK[Run it, one write with ack and status] --> FS
+  FE -->|timer, pin, or command needing a full wake| RS([Restart, treated as a wake])
+  FE -->|a condition lapsed| C
+  LV -->|no| C[Close connections, GPS off]
   C --> SV[Save trip state and data counters to flash]
   SV --> MD{Shutdown or critical heat?}
   MD -->|yes| RO[Modem radio off]
@@ -246,6 +252,14 @@ flowchart TD
     <li>The test commands work: <code>fakebatt</code>, <code>fakeboard</code>, <code>fakemove</code> and <code>crash</code>. Outside debug mode the board refuses them.</li>
     <li>The log records detailed (debug-level) lines.</li>
   </ul>
-  <p class="muted">Turning it off clears any fake values straight away. Debug mode doesn't change the states or intervals.</p>
+  <p class="muted">Turning it off clears any fake values straight away. Debug mode doesn't change the states.</p>
+  <h3>On external power</h3>
+  <p>The board can't see the USB cable (the port goes through the CH343 serial chip), so it judges external power from the battery gauge: charging, or held at 4.15 V or more and not discharging. With debug mode on and external power:</p>
+  <ul>
+    <li><b>Fast check-ins:</b> parked check-ins every 60 s on Wi-Fi (3 min on cellular), still with real deep sleep.</li>
+    <li><b>Live</b>, if the battery is also 90 % or more and it's parked on Wi-Fi: instead of sleeping it stays awake with the command stream open over Wi-Fi. A command is acked within seconds, together with an updated status. It does a full check-in every 30 s, and uploads the log every 15 s while the log grows. The LED glows dim purple.</li>
+    <li>Live ends as soon as debug mode ends, external power goes, the battery drops under 90 %, Wi-Fi drops or the board gets hot. The board then sleeps for real.</li>
+  </ul>
+  <p class="muted">Live mode doesn't exercise real deep sleep, so test sleep current and wake-ups with live off.</p>
 </section>
 </div>

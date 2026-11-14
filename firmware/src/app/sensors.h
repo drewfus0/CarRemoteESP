@@ -14,6 +14,8 @@ class Sensors {
 
   // Cell voltage (mV) and state of charge. Returns false if no gauge or no cell fitted.
   bool readBattery(int& mv, float& pct);
+  // Charge (+) or discharge (-) rate from the gauge, % per hour (MAX17048 CRATE).
+  bool readCrate(float& pctPerHour);
 
   // Cabin temperature (°C) and relative humidity (%).
   bool readCabin(float& c, float& rh);

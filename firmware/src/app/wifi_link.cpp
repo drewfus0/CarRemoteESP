@@ -33,7 +33,7 @@ struct WifiCache {
   bool lastWasHome;
   uint8_t homeMisses;
 };
-RTC_DATA_ATTR static WifiCache cache;
+RTC_NOINIT_ATTR static WifiCache cache;  // also kept through restarts (live mode); magic-checked
 static constexpr uint32_t CACHE_MAGIC = 0x51F10001;
 static int curIdx = -1;
 

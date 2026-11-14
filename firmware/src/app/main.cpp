@@ -30,7 +30,9 @@ static TlsClient streamTls(at, 1);  // command stream (cellular only)
 static WifiHttps wifiHttps;         // requests over Wi-Fi (parked check-ins, OTA)
 static Preferences prefs;
 static FirebaseClient fb(tls, prefs);
-static CommandStream stream(streamTls, fb);
+static CellStreamLink cellStreamLink(streamTls);
+static WifiStreamLink wifiStreamLink(wifiHttps);
+static CommandStream stream(cellStreamLink, fb);
 static Sensors sensors;
 
 static const String CAR_PATH = String("/cars/") + CAR_ID;
@@ -117,6 +119,7 @@ struct RtcState {
   bool anchorFixTried; // one GPS attempt at home to learn the parked spot after a restart
   HistPoint hist[HIST_BUF];  // unsent history points, oldest at histHead
   uint8_t histHead, histCount;
+  uint8_t fakeWake;  // set before a live (fake sleep) restart: why it "woke" (FakeWake)
   bool cfgUnsent;  // /config in the database is out of date: send it with the next write
   // Ack of the latest command, not yet written (goes out with the next report or ack write).
   struct {
@@ -128,8 +131,11 @@ struct RtcState {
   } ack;
 };
 static_assert(HIST_BUF <= 255, "histHead/histCount are uint8_t");
-RTC_DATA_ATTR static RtcState rtc;
-static constexpr uint32_t RTC_MAGIC = 0xCA7C0DE9;  // bump when RtcState changes
+// NOINIT: kept through software restarts too (live mode, reboot, OTA), not only deep sleep.
+// RTC_DATA_ATTR would be reloaded from the image on every restart. Power-on: garbage, caught by
+// the magic check. After a crash it is reset anyway (setup), in case it caused the crash.
+RTC_NOINIT_ATTR static RtcState rtc;
+static constexpr uint32_t RTC_MAGIC = 0xCA7C0DEB;  // bump when RtcState changes
 static constexpr uint32_t TRIP_VERSION = 1;
 
 static Mode mode = Mode::Parked;
@@ -153,6 +159,7 @@ static bool logPending = false;       // upload the log after the current comman
 static const char* logReason = "request";
 static bool wifiScanPending = false;
 static bool onWifi = false;           // fb is using Wi-Fi for this check-in
+static bool fakeWoke = false;         // this run started from a live (fake sleep) restart
 
 // Alerts waiting to be sent with the next report.
 struct Alert {
@@ -230,6 +237,47 @@ static float boardC(bool live) {
   if (fakeBoardActive()) return rtc.fakeBoardC;
   return live || isnan(wakeBoardC) ? temperatureRead() : wakeBoardC;
 }
+
+// ---------------------------------------------------------------------------
+// External power (USB on the bench, or the car's 5 V). The USB-C port goes through the CH343
+// serial chip, so the ESP32 can't see it; read it from the battery instead: charging, or held
+// full and not discharging. Real gauge values (fakes don't count). Re-read at most every 10 s.
+
+struct PowerState {
+  bool ext;
+  bool hasCrate;
+  float crate;  // %/h, + charging
+  float soc;    // %
+  int mv;
+};
+
+static PowerState power() {
+  static PowerState p{};
+  static uint32_t readMs = 0;
+  static bool read = false;
+  if (read && millis() - readMs < 10000) return p;
+  read = true;
+  readMs = millis();
+  p = PowerState{};
+  if (!sensors.readBattery(p.mv, p.soc)) return p;
+  p.hasCrate = sensors.readCrate(p.crate);
+  p.ext = p.hasCrate && (p.crate > CHARGING_CRATE || (p.mv >= EXT_POWER_MV && p.crate > EXT_POWER_CRATE));
+  return p;
+}
+
+// Live (fake sleep) needs: debug mode, external power, a nearly full cell, Wi-Fi, no heat or
+// battery trouble, and parked. Checked again every 10 s while live.
+static const char* liveBlocker() {
+  if (!debugActive()) return "debug off";
+  PowerState p = power();
+  if (!p.ext) return "no external power";
+  if (p.soc < LIVE_MIN_SOC) return "battery under 90%";
+  if (!onWifi || !wifilink::up()) return "not on Wi-Fi";
+  if ((Heat)rtc.heat != Heat::Ok) return "board hot";
+  if (rtc.battLow || mode != Mode::Parked) return "not parked";
+  return nullptr;
+}
+static bool liveAllowed() { return liveBlocker() == nullptr; }
 
 // ---------------------------------------------------------------------------
 // Persistence (A2)
@@ -447,6 +495,10 @@ static uint32_t intervalFor(Mode m) {
   if (m == Mode::Shutdown) return 0;
   // Parked: the check-in interval depends on why it's parked.
   uint32_t s = rtc.battLow ? LOW_BATT_INTERVAL_S : justParked() ? RECENT_INTERVAL_S : parkedIntervalS;
+  // Debug mode on external power: check in fast, so bench tests don't wait for the interval.
+  if (debugActive() && !rtc.battLow && power().ext) {
+    s = liveAllowed() ? LIVE_INTERVAL_S : min(s, onWifi ? DEBUG_FAST_INTERVAL_S : DEBUG_FAST_CELL_INTERVAL_S);
+  }
   if ((Heat)rtc.heat != Heat::Ok) s = max(s, HOT_MIN_INTERVAL_S);
   return s;
 }
@@ -526,6 +578,7 @@ static bool ensureNetwork(uint32_t timeoutMs) {
 
 // Requests over cellular (awake modes, or when there's no Wi-Fi).
 static void useCell() {
+  stream.setLink(cellStreamLink);
   if (!onWifi && &fb.transport() == &tls) return;
   wifiHttps.close();
   wifilink::off();
@@ -1047,6 +1100,18 @@ static bool report(bool pollCmd) {
   }
   s["boardC"] = serialized(String(boardC(isAwakeMode(mode)), 1));
   s["heat"] = heatName((Heat)rtc.heat);
+  PowerState pw = power();
+  s["extPower"] = pw.ext;
+  if (pw.hasCrate) s["crate"] = serialized(String(pw.crate, 1));
+  if (debugActive()) {
+    // Debug extras: whether this check-in ends in a live (fake) sleep, and why not.
+    const char* why = liveBlocker();
+    s["live"] = !why;
+    if (why) s["liveWhy"] = why;
+    s["heap"] = ESP.getFreeHeap();
+    s["wakeModem"] = wakeModemState;
+    if (fakeWoke) s["fakeWake"] = true;
+  }
   s["motionSensor"] = sensors.hasMotion();
   s["cabinSensor"] = sensors.cabinSensor();
   s["net"] = onWifi ? "wifi" : "cell";
@@ -1165,7 +1230,84 @@ static bool report(bool pollCmd) {
 // ---------------------------------------------------------------------------
 // Sleep
 
+// Before this run ends (sleep or restart): save state and carry this run's data counts in RTC.
+static void endRun() {
+  saveTrip();
+  saveCounters();
+  rtc.counters.bytes += tls.bytesSent + tls.bytesRecv + streamTls.bytesSent + streamTls.bytesRecv;
+  rtc.counters.opens += tls.opens + streamTls.opens;
+  rtc.counters.wifiBytes += wifiHttps.bytesSent + wifiHttps.bytesRecv;
+  rtc.lastMode = (uint8_t)mode;
+}
+
+// Why a live (fake sleep) run ended in a restart; the next boot treats it as that kind of wake.
+enum : uint8_t { FW_NONE, FW_TIMER, FW_COMMAND, FW_IGNITION, FW_MOTION };
+
+// Debug bench mode ("live"): instead of deep sleep, stay awake on Wi-Fi with the command stream
+// open, so a command is handled within a second or two: ack, settings and status in one write.
+// The timer, the ignition or motion pin, or a command that needs the full wake path (mode
+// change, locate, update) end it with a restart that the next boot treats as a wake. Returns
+// the seconds left if the conditions lapse, so the caller sleeps for real instead.
+static uint32_t fakeSleep(uint32_t seconds) {
+  LOG("[live] fake sleep %lus (debug mode, external power, Wi-Fi)\n", seconds);
+  setGnss(false);
+  tls.close();
+  stream.setLink(wifiStreamLink);
+  if (sensors.hasMotion()) sensors.armMotion(MOTION_THRESHOLD_MG);
+  led(8, 0, 8);  // dim purple: live
+  const String cmdPath = CAR_PATH + "/cmd";
+  uint32_t t0 = millis(), checkMs = t0, logMs = 0;
+  size_t loggedBytes = 0;
+  uint8_t why = FW_NONE;
+  while (why == FW_NONE) {
+    esp_task_wdt_reset();
+    String json;
+    if (stream.service(cmdPath, json)) {
+      bool ran = json.length() ? takeCommand(json, true) : pollCommand();
+      if (ran) {
+        expireFakes();
+        updateHeat(false);
+        bool full = decideMode() != mode || rtc.fixRequested || ota::wanted();
+        report(false);  // ack, settings and status together; runs slow work (may reboot)
+        led(8, 0, 8);
+        if (full) why = FW_COMMAND;
+        checkMs = millis() - 10000;  // re-check the live conditions now (e.g. after "debug off")
+      }
+    }
+    if (millis() - t0 >= seconds * 1000UL) why = FW_TIMER;
+    if (override_ != Override::Parked && ignitionOn()) why = FW_IGNITION;
+    if (sensors.hasMotion() && digitalRead(PIN_MOTION_INT) == LOW) why = FW_MOTION;
+    if (millis() - checkMs >= 10000) {
+      checkMs = millis();
+      expireFakes();
+      if (const char* b = liveBlocker()) {
+        LOG("[live] ending: %s\n", b);
+        stream.close();
+        uint32_t done = (millis() - t0) / 1000;
+        return seconds > done + 10 ? seconds - done : 10;
+      }
+    }
+    // Live log: the page's Log panel follows along (Wi-Fi only, so no mobile data).
+    if ((!logMs || millis() - logMs >= LIVE_LOG_S * 1000UL) && logBytes() != loggedBytes) {
+      logMs = millis();
+      loggedBytes = logBytes();
+      uploadLog("live");
+    }
+    delay(20);
+  }
+  static const char* names[] = {"", "timer", "command", "ignition", "motion"};
+  LOG("[live] wake (%s) after %lus\n", names[why], (millis() - t0) / 1000);
+  stream.close();
+  wifiHttps.close();
+  endRun();
+  rtc.fakeWake = why;
+  Serial.flush();
+  delay(50);
+  esp_restart();
+}
+
 [[noreturn]] static void goToSleep(uint32_t seconds, bool radioOff = false) {
+  if (!radioOff && liveAllowed()) seconds = fakeSleep(seconds);  // returns only if live lapsed
   stream.close();
   tls.close();
   wifiHttps.close();
@@ -1174,12 +1316,7 @@ static bool report(bool pollCmd) {
   // gnssOn is RAM-only, so after a wake it reads false even if the receiver was left on. Always
   // switch it off explicitly; it would otherwise run (~30 mA) through the whole sleep.
   if (modemReady) modem.gnssPower(false);
-  saveTrip();
-  saveCounters();
-  rtc.counters.bytes += tls.bytesSent + tls.bytesRecv + streamTls.bytesSent + streamTls.bytesRecv;
-  rtc.counters.opens += tls.opens + streamTls.opens;
-  rtc.counters.wifiBytes += wifiHttps.bytesSent + wifiHttps.bytesRecv;
-  rtc.lastMode = (uint8_t)mode;
+  endRun();
   bool shutdown = mode == Mode::Shutdown;
 
   if (modemReady) {
@@ -1414,12 +1551,23 @@ void setup() {
   hotAlertC = prefs.getFloat("hotalert", HOT_ALERT_DEFAULT_C);
   cfgRev = prefs.getUInt("cfgrev", 0);
 
-  if (rtc.magic != RTC_MAGIC) {  // power-on: start fresh, then restore what flash kept
+  bool crashed = resetReason == ESP_RST_PANIC || resetReason == ESP_RST_INT_WDT || resetReason == ESP_RST_TASK_WDT ||
+                 resetReason == ESP_RST_WDT || resetReason == ESP_RST_BROWNOUT;
+  // Power-on (or after a crash, in case bad state caused it): start fresh, then restore what
+  // flash kept. Deep sleep and software restarts keep the RTC state.
+  if (rtc.magic != RTC_MAGIC || crashed) {
     memset(&rtc, 0, sizeof(rtc));
     rtc.magic = RTC_MAGIC;
     rtc.lastMode = (uint8_t)Mode::Parked;
     restoreFromFlash();
   }
+  // A live (fake sleep) run restarted to "wake": treat it as the wake it stands for.
+  if (rtc.fakeWake && resetReason == ESP_RST_SW) {
+    fakeWoke = true;
+    cause = rtc.fakeWake == FW_IGNITION || rtc.fakeWake == FW_MOTION ? ESP_SLEEP_WAKEUP_EXT1 : ESP_SLEEP_WAKEUP_TIMER;
+    ext1 = rtc.fakeWake == FW_IGNITION ? 1ULL << PIN_IGN_SENSE : rtc.fakeWake == FW_MOTION ? 1ULL << PIN_MOTION_INT : 0;
+  }
+  rtc.fakeWake = FW_NONE;
   // Any start that isn't a wake from deep sleep (power-on, OTA, reboot, crash): refresh /config,
   // so it always shows what this firmware is actually using.
   if (cause == ESP_SLEEP_WAKEUP_UNDEFINED) rtc.cfgUnsent = true;
@@ -1427,8 +1575,7 @@ void setup() {
   expireFakes();
 
   // A8: after a crash, watchdog or brownout, send an alert and the log leading up to it.
-  if (resetReason == ESP_RST_PANIC || resetReason == ESP_RST_INT_WDT || resetReason == ESP_RST_TASK_WDT ||
-      resetReason == ESP_RST_WDT || resetReason == ESP_RST_BROWNOUT) {
+  if (crashed) {
     LOG("[boot] previous run ended badly (reset reason %d)\n", (int)resetReason);
     addAlert("crashed", (float)resetReason);
     logPending = true;
@@ -1458,6 +1605,7 @@ void setup() {
   const char* wakeName = cause == ESP_SLEEP_WAKEUP_TIMER  ? "timer"
                          : cause == ESP_SLEEP_WAKEUP_EXT1 ? (ext1 & (1ULL << PIN_IGN_SENSE) ? "ignition" : "motion")
                                                           : "power-on/reset";
+  if (fakeWoke) wakeName = cause == ESP_SLEEP_WAKEUP_TIMER ? "live: timer/command" : ext1 & (1ULL << PIN_IGN_SENSE) ? "live: ignition" : "live: motion";
   updateHeat(false);
   mode = decideMode();
   LOG("\nCarRemoteESP %s, car '%s', wake #%lu (%s), mode %s (%s), override %s, board %.1f C (%s)\n",
