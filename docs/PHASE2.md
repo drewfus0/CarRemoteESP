@@ -103,7 +103,16 @@ DIP switches on the back: 1 CAM, 2 HUB, 3 4G, 4 USB. All four were ON as deliver
 | Cold boot (probe + one GPS try for the parked spot + CPOF) | 64 s, 0.93 mAh |
 | **At the 10-min interval** | 8.0 + 0.32 ≈ **8.3 mA → ~200 mAh/day → ~15 days per 3000 mAh** (was 2.4 days) |
 
-USB flashing works with HUB off (the hub is powered from VBUS). Not measured yet: a cellular check-in with a cold modem start (needs to be away from home Wi-Fi).
+USB flashing works with HUB off (the hub is powered from VBUS).
+
+| Measured (PPK2, home Wi-Fi switched off, so cellular; 2-min interval) | |
+|---|---|
+| Sleep floor | **8.0 mA** (modem unpowered between check-ins) |
+| Cellular check-in | **~63 s, ~0.8 mAh**, peaks ~800 mA: modem power-on + attach + report ≈ 0.32 mAh, plus the **45 s GPS attempt** at ~60 mA ≈ 0.48 mAh (no motion sensor, so every check-in away from home tries GPS; indoors it never gets a fix) |
+| **At the 10-min interval** | 8.0 + 4.8 ≈ **12.8 mA → ~310 mAh/day → ~10 days** per 3000 mAh |
+| Same with the LIS2DH12 fitted (no GPS per check-in) | 8.0 + ~1.9 ≈ **~10 mA → ~12 days** |
+
+Staying registered between check-ins (0.14) averaged ~17 mA in sleep alone, so on-demand power wins on cellular too. The biggest remaining cellular cost is the GPS attempt, which the motion sensor removes.
 
 ## Bench results: 2026-11-09 (USB-powered, no SHT40/LIS2DH12/ignition wiring yet)
 Driven through modes with admin writes to `/cars/crz/cmd`, serial log captured.
