@@ -3,7 +3,10 @@
 
 // Waveshare ESP32-S3-SIM7670G-4G pin map (board V2).
 // Source: docs.waveshare.com/ESP32-S3-SIM7670G-4G, verified on the bench in Phase 0.
-// The modem is powered by the "4G" DIP switch on the back; there is no PWRKEY GPIO.
+// Modem supply (V2 schematic): a P-FET switched by the "4G" DIP switch OR'd with GPIO21 (100k
+// pull-down). DIP ON = always powered. DIP OFF = GPIO21 HIGH powers it, LOW cuts it. PWRKEY is
+// pulled low by a transistor whenever the supply is up, so the modem boots on power-up.
+constexpr int PIN_MODEM_PWR = 21;
 
 constexpr int PIN_MODEM_RX = 17;   // ESP32 receives here (modem TXD)
 constexpr int PIN_MODEM_TX = 18;   // ESP32 transmits here (modem RXD)

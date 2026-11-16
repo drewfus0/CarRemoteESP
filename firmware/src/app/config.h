@@ -9,7 +9,7 @@
 #define SECRETS_CONFIGURED 0
 #endif
 
-#define FW_VERSION "phase2.5-0.14"
+#define FW_VERSION "phase2.5-0.15"
 
 // States
 //   MOVING    ignition on (page "driving" counts as on), or moved without it (until 10 min after
@@ -69,6 +69,11 @@ constexpr uint32_t DEBUG_FAST_CELL_INTERVAL_S = 180;  // same, on cellular (data
 constexpr uint32_t LIVE_INTERVAL_S = 30;         // live (fake sleep): full check-in this often
 constexpr float LIVE_MIN_SOC = 90.0f;            // live needs the cell at least this full
 constexpr uint32_t LIVE_LOG_S = 15;              // live: upload the log this often if it grew
+// Modem power (0.15): with the 4G DIP switch off, GPIO21 powers the modem only while needed.
+constexpr uint32_t MODEM_DIP_PROBE_MS = 12000;    // cold boot: a switch-powered modem answers by now
+constexpr uint32_t MODEM_BOOT_TIMEOUT_MS = 25000; // GPIO power-on until it answers AT
+constexpr uint32_t MODEM_RETRY_MS = 60000;        // after a failed power-on, wait before trying again
+constexpr uint32_t MODEM_POWEROFF_MS = 3000;      // after AT+CPOF, before cutting the supply
 constexpr uint32_t STATE_STALE_S = 7 * 86400;     // restored trip state older than this is dropped
 constexpr uint32_t COUNTER_SAVE_S = 3600;         // data counters saved to flash at most hourly
 constexpr uint32_t LED_FLASH_MS = 300;            // result flash before sleep

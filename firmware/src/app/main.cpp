@@ -115,6 +115,7 @@ struct RtcState {
   float fakeBoardC;
   uint32_t fakeBoardUntil;
   bool modemRadioOff;  // CFUN=0 (on Wi-Fi, critical heat or shutdown)
+  uint8_t modemPwr;    // how the modem is powered (MP_*), found once per cold boot
   uint8_t failStreak;  // parked check-ins failed in a row
   bool anchorFixTried; // one GPS attempt at home to learn the parked spot after a restart
   HistPoint hist[HIST_BUF];  // unsent history points, oldest at histHead
@@ -135,7 +136,7 @@ static_assert(HIST_BUF <= 255, "histHead/histCount are uint8_t");
 // RTC_DATA_ATTR would be reloaded from the image on every restart. Power-on: garbage, caught by
 // the magic check. After a crash it is reset anyway (setup), in case it caused the crash.
 RTC_NOINIT_ATTR static RtcState rtc;
-static constexpr uint32_t RTC_MAGIC = 0xCA7C0DEB;  // bump when RtcState changes
+static constexpr uint32_t RTC_MAGIC = 0xCA7C0DEC;  // bump when RtcState changes
 static constexpr uint32_t TRIP_VERSION = 1;
 
 static Mode mode = Mode::Parked;
@@ -555,11 +556,99 @@ static void movedAlert(const char* type) {
 }
 
 // ---------------------------------------------------------------------------
+// Modem power (0.15)
+//
+// With the 4G DIP switch OFF, GPIO21 switches the modem's supply (HIGH = on; a 100k pull-down
+// keeps it off through reset and deep sleep). It's powered only when something needs it:
+// cellular, GPS or diagnostics. A Wi-Fi check-in at home never turns it on. Before sleep or a
+// restart it gets AT+CPOF and then loses power: ~6 mA saved over CFUN=0 + modem sleep.
+// With the DIP switch ON it's always powered, so we keep the old way (radio off, sleep via DTR).
+// Which one applies is found once per cold boot: a modem that answers while GPIO21 is low, given
+// time to boot, must be powered by the switch.
+enum : uint8_t { MP_UNKNOWN, MP_GPIO, MP_DIP };
+static bool modemPoweredHere = false;  // GPIO21 driven high in this run
+static uint32_t modemFailMs = 0;       // millis() of a failed power-up (retry after a while)
+
+static const char* modemPwrName() {
+  return rtc.modemPwr == MP_GPIO ? "gpio" : rtc.modemPwr == MP_DIP ? "dip" : "unknown";
+}
+
+static void modemPin(bool high) {
+  gpio_hold_dis((gpio_num_t)PIN_MODEM_PWR);
+  pinMode(PIN_MODEM_PWR, OUTPUT);
+  digitalWrite(PIN_MODEM_PWR, high ? HIGH : LOW);
+}
+
+// Settle MP_UNKNOWN (cold boot only). GPIO21 is low, so only a switch-powered modem can answer.
+static void probeModemPower() {
+  if (rtc.modemPwr != MP_UNKNOWN) return;
+  uint32_t up = millis();
+  uint32_t wait = up < MODEM_DIP_PROBE_MS ? MODEM_DIP_PROBE_MS - up : 0;
+  bool answered = modem.begin(max<uint32_t>(wait, 1500));
+  rtc.modemPwr = answered ? MP_DIP : MP_GPIO;
+  if (answered) modemReady = true;
+  LOG("[modem] power: %s\n", answered ? "4G DIP switch (always on)" : "GPIO21 (on demand)");
+}
+
+// Make sure the modem is powered and answering. Cheap when it already is.
+static bool modemUp() {
+  if (modemReady) return true;
+  if (modemFailMs && millis() - modemFailMs < MODEM_RETRY_MS) return false;
+  probeModemPower();
+  if (modemReady) return true;
+  uint32_t t0 = millis();
+  if (rtc.modemPwr == MP_GPIO) {
+    if (!modemPoweredHere) {
+      modemPin(true);
+      modemPoweredHere = true;
+      rtc.modemRadioOff = false;  // a fresh boot starts with the radio on
+      gnssOn = false;
+      networkUp = false;
+      LOG("[modem] power on\n");
+    }
+    modemReady = modem.begin(MODEM_BOOT_TIMEOUT_MS);
+  } else {
+    modemReady = modem.begin(5000);
+  }
+  if (modemReady) {
+    modemFailMs = 0;
+    LOG("[modem] ready in %lums\n", millis() - t0);
+  } else {
+    modemFailMs = millis() ? millis() : 1;
+    LOG("[modem] no response (%s)\n", modemPwrName());
+  }
+  return modemReady;
+}
+
+// For status: "power off" (GPIO mode, unpowered), else the radio state.
+static const char* modemRadioName() {
+  if (rtc.modemPwr == MP_GPIO && !modemPoweredHere) return "power off";
+  return rtc.modemRadioOff ? "off" : "on";
+}
+
+// Before deep sleep or a restart (GPIO mode): shut the modem down cleanly, then cut its supply.
+static void modemPowerOff() {
+  if (rtc.modemPwr != MP_GPIO) return;
+  if (modemPoweredHere) {
+    if (modemReady) {
+      at.cmd("AT+CPOF", nullptr, 5000);
+      delay(MODEM_POWEROFF_MS);
+    }
+    LOG("[modem] power off\n");
+  }
+  modemPin(false);
+  modemPoweredHere = false;
+  modemReady = false;
+  gnssOn = false;
+  networkUp = false;
+}
+
+// ---------------------------------------------------------------------------
 // Network and GNSS
 
 static bool ensureNetwork(uint32_t timeoutMs) {
   if (networkUp && modem.isAttached()) return true;
-  if (!modemReady) return false;
+  if (!modemUp()) return false;
   led(0, 0, 40);
   networkUp = modem.isAttached() || modem.attach(timeoutMs);  // attach() also turns the radio on
   if (networkUp) {
@@ -605,7 +694,13 @@ static bool ensureParkedLink() {
 }
 
 static void setGnss(bool on) {
-  if (on != gnssOn) gnssOn = modem.gnssPower(on) ? on : gnssOn;
+  if (on == gnssOn) return;
+  if (on && !modemUp()) return;  // powers the modem if needed
+  if (!on && !modemReady) {      // modem off: so is its GNSS
+    gnssOn = false;
+    return;
+  }
+  gnssOn = modem.gnssPower(on) ? on : gnssOn;
 }
 
 static float distanceM(double lat1, double lon1, double lat2, double lon2) {
@@ -665,6 +760,10 @@ static void readGnss() {
 
 static bool waitForFix(uint32_t timeoutS) {
   setGnss(true);
+  if (!gnssOn) {
+    LOG("[gnss] no fix: modem not available\n");
+    return false;
+  }
   uint32_t t0 = millis();
   while (millis() - t0 < timeoutS * 1000) {
     GnssFix f;
@@ -705,6 +804,8 @@ static bool writeDiag() {
   d["ts"][".sv"] = "timestamp";
   d["fw"] = FW_VERSION;
   d["built"] = __DATE__ " " __TIME__;
+  d["modemPwr"] = modemPwrName();
+  if (modemUp()) {  // diag powers the modem if it's off (GPIO mode)
   d["modemRev"] = atText("AT+CGMR", "+CGMR:");
   d["iccid"] = atText("AT+CICCID", "+ICCID:");
   d["cpsi"] = atText("AT+CPSI?", "+CPSI:");
@@ -716,10 +817,13 @@ static bool writeDiag() {
   d["csclk"] = atText("AT+CSCLK?", "+CSCLK:");
   d["gnssPwr"] = atText("AT+CGNSSPWR?", "+CGNSSPWR:");
   d["wakeModem"] = wakeModemState;
-  at.verbose = prev;
   NetInfo n = modem.netInfo();
   d["csq"] = n.csq;
   d["rsrp"] = n.rsrp;
+  } else {
+    d["modem"] = "no response";
+  }
+  at.verbose = prev;
   d["reset"] = (int)esp_reset_reason();
   d["uptimeS"] = millis() / 1000;
   d["wakes"] = rtc.wakes;
@@ -735,7 +839,7 @@ static bool writeDiag() {
   d["liveBoardC"] = serialized(String(temperatureRead(), 1));
   d["cmdseq"] = prefs.getULong64("cmdseq", 0);
   d["net"] = onWifi ? "wifi" : "cell";
-  d["modemRadio"] = rtc.modemRadioOff ? "off" : "on";
+  d["modemRadio"] = modemRadioName();
   d["wifiConfigured"] = wifilink::configured();
   if (onWifi) {
     d["wifiSsid"] = wifilink::ssid();
@@ -1008,6 +1112,7 @@ static void runDeferred(bool linkOk) {
       Serial.flush();
       abort();
     }
+    modemPowerOff();
     LOG("[cmd] rebooting\n");
     Serial.flush();
     delay(200);
@@ -1115,7 +1220,8 @@ static bool report(bool pollCmd) {
   s["motionSensor"] = sensors.hasMotion();
   s["cabinSensor"] = sensors.cabinSensor();
   s["net"] = onWifi ? "wifi" : "cell";
-  s["modemRadio"] = rtc.modemRadioOff ? "off" : "on";
+  s["modemRadio"] = modemRadioName();
+  s["modemPwr"] = modemPwrName();
   if (onWifi) {
     s["wifiSsid"] = wifilink::ssid();
     s["wifiRssi"] = wifilink::rssi();
@@ -1299,6 +1405,7 @@ static uint32_t fakeSleep(uint32_t seconds) {
   LOG("[live] wake (%s) after %lus\n", names[why], (millis() - t0) / 1000);
   stream.close();
   wifiHttps.close();
+  modemPowerOff();
   endRun();
   rtc.fakeWake = why;
   Serial.flush();
@@ -1313,14 +1420,18 @@ static uint32_t fakeSleep(uint32_t seconds) {
   wifiHttps.close();
   wifilink::off();
   setGnss(false);
-  // gnssOn is RAM-only, so after a wake it reads false even if the receiver was left on. Always
-  // switch it off explicitly; it would otherwise run (~30 mA) through the whole sleep.
-  if (modemReady) modem.gnssPower(false);
   endRun();
   bool shutdown = mode == Mode::Shutdown;
 
-  if (modemReady) {
-    if ((shutdown || radioOff) && !rtc.modemRadioOff) {
+  probeModemPower();  // cold boot that never needed the modem: find out how to leave it
+  if (rtc.modemPwr == MP_GPIO) {
+    modemPowerOff();  // CPOF, then GPIO21 low (held through the sleep)
+    gpio_hold_en((gpio_num_t)PIN_MODEM_PWR);
+  } else if (modemReady) {
+    // gnssOn is RAM-only, so after a wake it reads false even if the receiver was left on. Always
+    // switch it off explicitly; it would otherwise run (~30 mA) through the whole sleep.
+    modem.gnssPower(false);
+    if ((shutdown || radioOff || onWifi) && !rtc.modemRadioOff) {
       at.cmd("AT+CFUN=0", nullptr, 10000);  // radio off
       rtc.modemRadioOff = true;
     }
@@ -1390,6 +1501,7 @@ static void runOta() {
     stream.close();
     tls.close();
     wifiHttps.close();
+    modemPowerOff();
     LOG("[ota] rebooting into the new firmware\n");
     Serial.flush();
     delay(300);
@@ -1527,6 +1639,7 @@ void setup() {
   digitalWrite(PIN_MODEM_DTR, LOW);
   gpio_hold_dis((gpio_num_t)PIN_MODEM_DTR);
   gpio_deep_sleep_hold_dis();
+  modemPin(false);  // modem supply off until something needs it (no effect if the 4G DIP is on)
 
   esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
   uint64_t ext1 = cause == ESP_SLEEP_WAKEUP_EXT1 ? esp_sleep_get_ext1_wakeup_status() : 0;
@@ -1613,19 +1726,21 @@ void setup() {
                 boardC(false), heatName((Heat)rtc.heat));
 
   at.verbose = false;
-  modemReady = modem.begin(20000);
-  if (modemReady) {
-    // Power hunt: what the modem was doing while we slept (before we change anything).
-    wakeModemState = "cfun " + atText("AT+CFUN?", "+CFUN:") + ", gnss " + atText("AT+CGNSSPWR?", "+CGNSSPWR:") +
-                     ", csclk " + atText("AT+CSCLK?", "+CSCLK:");
-    LOG("[modem] at wake: %s\n", wakeModemState.c_str());
+  if (rtc.modemPwr == MP_DIP) {
+    modemReady = modem.begin(20000);
+    if (modemReady) {
+      // Power hunt: what the modem was doing while we slept (before we change anything).
+      wakeModemState = "cfun " + atText("AT+CFUN?", "+CFUN:") + ", gnss " + atText("AT+CGNSSPWR?", "+CGNSSPWR:") +
+                       ", csclk " + atText("AT+CSCLK?", "+CSCLK:");
+      LOG("[modem] at wake: %s\n", wakeModemState.c_str());
+    } else {
+      LOG("[modem] no response (4G DIP switch)\n");
+    }
+  } else {
+    // GPIO mode: off until needed. Unknown (cold boot): settled when first needed, or at sleep.
+    wakeModemState = rtc.modemPwr == MP_GPIO ? "power off (gpio)" : "not checked yet";
   }
   if (ota::pendingVerify()) verifyNewFirmware();  // returns only once confirmed
-  if (!modemReady) {
-    LOG("[modem] no response; is the 4G DIP switch on?\n");
-    led(40, 0, 0);
-    goToSleep(FAILED_CHECKIN_RETRY_S);
-  }
 
   // Already reported the shutdown: stay off until ignition (or the fake value expires).
   if (mode == Mode::Shutdown && (Mode)rtc.lastMode == Mode::Shutdown) goToSleep(0);
@@ -1691,6 +1806,7 @@ void loop() {
         LOG("[recover] too many failures, restarting\n");
         saveTrip();
         saveCounters(true);
+        modemPowerOff();  // GPIO mode: the restart also gives the modem a clean power cycle
         ESP.restart();
       }
       if (consecutiveFailures % REATTACH_AFTER_FAILURES == 0) {

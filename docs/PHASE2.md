@@ -93,6 +93,18 @@ DIP switches on the back: 1 CAM, 2 HUB, 3 4G, 4 USB. All four were ON as deliver
 - **Modem:** ~6 mA even with CFUN=0 + CSCLK=1. Next step is firmware `0.15`: 4G DIP off, power the modem from **GPIO21** only while it's needed, `AT+CPOF` before cutting it. Cold attach costs ~20 s × ~120 mA ≈ 0.7 mAh, less than ~1.4 mAh for staying registered over a 10-min interval.
 - **Estimate after 0.15** (10-min interval, Wi-Fi at home): ~7.9 mA sleep + ~0.1 mA for check-ins ≈ **8 mA → ~190 mAh/day → ~15 days per 3000 mAh**. On cellular, slightly less.
 
+### Firmware `phase2.5-0.15`: modem powered on demand (2026-11-17)
+**Setup: DIP switches 1 CAM off, 2 HUB off, 3 4G off, 4 USB on. Camera unplugged.** GPIO21 powers the modem only for cellular, GPS, diagnostics or locate; before sleep or any restart it gets `AT+CPOF` and loses its supply (GPIO21 held low). A cold boot detects which supply is fitted: a modem that answers within 12 s with GPIO21 low is on the DIP switch, and then the old behaviour applies (CFUN=0 on Wi-Fi, CSCLK=1). Status/diag show `modemPwr` (`gpio`/`dip`) and `modemRadio: power off`.
+
+| Measured (PPK2, Wi-Fi at home, 2-min interval) | |
+|---|---|
+| Sleep floor | **8.0 mA** (same as with the modem switched off) |
+| Wi-Fi check-in, modem never powered | **3.4 s, 0.053 mAh**, peak ~450 mA |
+| Cold boot (probe + one GPS try for the parked spot + CPOF) | 64 s, 0.93 mAh |
+| **At the 10-min interval** | 8.0 + 0.32 ≈ **8.3 mA → ~200 mAh/day → ~15 days per 3000 mAh** (was 2.4 days) |
+
+USB flashing works with HUB off (the hub is powered from VBUS). Not measured yet: a cellular check-in with a cold modem start (needs to be away from home Wi-Fi).
+
 ## Bench results: 2026-11-09 (USB-powered, no SHT40/LIS2DH12/ignition wiring yet)
 Driven through modes with admin writes to `/cars/crz/cmd`, serial log captured.
 
