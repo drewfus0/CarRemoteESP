@@ -64,6 +64,35 @@ USB powers the CH343 and the charger, so readings with USB connected are meaning
 - Whether the visited network grants PSM/eDRX (`AT+CPSMS?`, `AT+CEDRXRDP` in the bring-up console). Probably not on a roaming SIM.
 - The red network LED and blue power LED draw current. Note their contribution (desolder later if worthwhile).
 
+**Logging script:** `tools/ppk_log.py` (venv in `tools/.venv`, `pip install ppk2-api`). It powers the board from the PPK2, saves 100 ms bins to `tools/ppk_runs/*.csv`, and prints the sleep floor, each wake's length and charge, and the average.
+```
+tools/.venv/Scripts/python tools/ppk_log.py --label baseline --minutes 10 --cycle
+```
+Close nRF Connect's Power Profiler first (it holds the port). The PPK2 cuts the board's power when the script exits.
+
+## Sleep current hunt: 2026-11-16/17 (PPK2, 3.8 V, `phase2.5-0.14`, 2-min interval)
+
+DIP switches on the back: 1 CAM, 2 HUB, 3 4G, 4 USB. All four were ON as delivered.
+
+| # | Setup | Sleep floor | Notes |
+|---|---|---|---|
+| 1 | All DIPs on, camera + BME280 fitted, on cellular | **38.7 mA** | Check-ins ~3 s / 0.085 mAh. Average 53 mA → 2.4 days per 3000 mAh |
+| 2 | 4G off (modem unpowered) | 32.0 mA | Modem registered = ~6.7 mA |
+| 3 | 4G, HUB, CAM off | **8.4 mA** | **HUB was ~24 mA**: it powers the CH334F USB hub + CH343P from the battery (`UVSET` enables the `UV3V3` buck). Awake current also fell 67 → 43 mA |
+| 4 | 4G on, HUB/CAM off, on Wi-Fi (modem radio off, CFUN=0) | 14.5 mA, flat | Modem with radio off still ~6 mA: not really sleeping |
+| 4 | same, but registered on cellular | ~17 mA avg (14.2 floor + paging) | |
+| 5 | 4G off, ESP32 held in RESET | 9.9 mA | ESP32 off and still ~8–10 mA → the rest is **board hardware**, not our sleep code |
+| 6 | 4G off, camera unplugged | 8.0 mA | Camera ~0.4 mA |
+| 7 | + BME280 unplugged, USB DIP off | **7.86 mA** | Both together ~0.14 mA |
+
+**Findings**
+- **Keep HUB and CAM off.** The hub still gets power from USB VBUS when a cable is plugged in (`UVSET` is also fed from `UVBUS`), so serial flashing should still work. Not yet re-checked.
+- **Unplug the camera** (or keep CAM on). With CAM off, a fitted camera pulls camera pins low through its input protection: GPIO8 (ignition sense) read LOW and the board stayed awake in `moving (ignition)` mode. The ignition setting was set to `off` as a workaround; set it back to `auto` once IO8 reads high.
+- The board's own I²C pull-ups (R71/R73 on GPIO15/16) go to the **camera** rail `CV3V3`. With CAM off, the gauge and BME280 rely on the breakout's pull-ups. Fine while the BME280 is fitted; needs external 4.7 kΩ pull-ups to 3V3 if it's removed.
+- **~7.9 mA is the board's floor** with everything optional removed. The EA3036C regulator is rated ~0.2 mA, so the rest is likely the LEDs (WS2812 idle, blue power LED) and the USB chips being part-powered through their signal lines. Only fixable with hardware rework (desolder, cut traces).
+- **Modem:** ~6 mA even with CFUN=0 + CSCLK=1. Next step is firmware `0.15`: 4G DIP off, power the modem from **GPIO21** only while it's needed, `AT+CPOF` before cutting it. Cold attach costs ~20 s × ~120 mA ≈ 0.7 mAh, less than ~1.4 mAh for staying registered over a 10-min interval.
+- **Estimate after 0.15** (10-min interval, Wi-Fi at home): ~7.9 mA sleep + ~0.1 mA for check-ins ≈ **8 mA → ~190 mAh/day → ~15 days per 3000 mAh**. On cellular, slightly less.
+
 ## Bench results: 2026-11-09 (USB-powered, no SHT40/LIS2DH12/ignition wiring yet)
 Driven through modes with admin writes to `/cars/crz/cmd`, serial log captured.
 

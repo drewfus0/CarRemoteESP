@@ -1,0 +1,183 @@
+"""Log the board's current draw with a Nordic PPK2 in source-meter mode.
+
+The PPK2 replaces the 18650: VOUT -> battery holder +, GND -> battery holder -. USB unplugged.
+
+  tools/.venv/Scripts/python tools/ppk_log.py --label baseline --minutes 10
+
+Writes tools/ppk_runs/<time>-<label>.csv (one row per 100 ms: mean and max current in mA)
+and prints a 10 s live line plus a summary at the end (or on Ctrl-C):
+sleep floor, each wake (start, length, charge), and the average over the run.
+"""
+import argparse
+import csv
+import datetime as dt
+import os
+import statistics
+import sys
+import time
+
+from ppk2_api.ppk2_api import PPK2_MP
+
+BIN_S = 0.1          # CSV resolution
+LIVE_S = 10          # live line every 10 s
+
+
+def find_port(port):
+    if port:
+        return port
+    ports = PPK2_MP.list_devices()
+    if not ports:
+        sys.exit("No PPK2 found (looking for 'nRF Connect USB CDC ACM').")
+    return ports[0]
+
+
+def summarise(bins, wake_ma):
+    """bins: list of (t_s, mean_mA, max_mA)."""
+    if not bins:
+        print("no data")
+        return
+    means = [b[1] for b in bins]
+    dur = bins[-1][0] - bins[0][0] + BIN_S
+    avg = statistics.fmean(means)
+    srt = sorted(means)
+    floor = srt[len(srt) // 10]          # 10th percentile of 100 ms bins
+    median = srt[len(srt) // 2]
+    thresh = wake_ma if wake_ma else floor * 1.5 + 10
+
+    # Wakes: runs of bins above the threshold, merged across gaps < 2 s.
+    wakes, cur, gap = [], None, 0
+    for t, m, mx in bins:
+        if m > thresh:
+            if cur is None:
+                cur = [t, t, 0.0, mx]
+            cur[1] = t
+            cur[2] += m * BIN_S / 3600   # mAh
+            cur[3] = max(cur[3], mx)
+            gap = 0
+        elif cur is not None:
+            gap += BIN_S
+            cur[2] += m * BIN_S / 3600
+            if gap >= 2:
+                wakes.append(cur)
+                cur, gap = None, 0
+    if cur is not None:
+        wakes.append(cur)
+
+    sleep_bins = [m for t, m, mx in bins if m <= thresh]
+    sleep_avg = statistics.fmean(sleep_bins) if sleep_bins else float("nan")
+    print("\n==== summary ====")
+    print(f"run           {dur/60:.1f} min, {len(bins)} bins")
+    print(f"average       {avg:.2f} mA  ->  {avg*24:.0f} mAh/day  ->  "
+          f"{3000/avg/24:.1f} days on a 3000 mAh 18650" if avg > 0 else "")
+    print(f"sleep floor   p10 {floor:.2f} mA, median {median:.2f} mA, "
+          f"mean below {thresh:.0f} mA: {sleep_avg:.2f} mA")
+    print(f"peak          {max(b[2] for b in bins):.0f} mA")
+    print(f"wakes (> {thresh:.0f} mA): {len(wakes)}")
+    for s, e, mah, mx in wakes:
+        print(f"  t={s:7.1f}s  {e - s + BIN_S:5.1f}s  {mah:.3f} mAh  peak {mx:.0f} mA")
+    if wakes:
+        per = statistics.fmean(w[2] for w in wakes)
+        print(f"  mean charge per wake {per:.3f} mAh")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--port")
+    ap.add_argument("--mv", type=int, default=3800, help="source voltage (battery stand-in)")
+    ap.add_argument("--minutes", type=float, default=0, help="0 = until Ctrl-C")
+    ap.add_argument("--label", default="run")
+    ap.add_argument("--wake-ma", type=float, default=0,
+                    help="threshold for counting a wake (default: 1.5 x floor + 10 mA)")
+    ap.add_argument("--cycle", action="store_true",
+                    help="power-cycle the board first (3 s off), so the run starts with a cold boot")
+    ap.add_argument("--keep-power", action="store_true",
+                    help="don't switch the output off at the end (note: the PPK2 still drops it "
+                         "once the serial port closes, so the board loses power either way)")
+    args = ap.parse_args()
+
+    out_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ppk_runs")
+    os.makedirs(out_dir, exist_ok=True)
+    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    path = os.path.join(out_dir, f"{stamp}-{args.label}.csv")
+
+    ppk = PPK2_MP(find_port(args.port), buffer_max_size_seconds=5, buffer_chunk_seconds=0.05)
+    # A previous run can leave the PPK2 streaming; stop it and drop the leftovers first.
+    for attempt in range(6):
+        # Stop, then drain until the line has been quiet for a full second.
+        ppk.stop_measuring()
+        quiet_since = time.monotonic()
+        deadline = quiet_since + 10
+        while time.monotonic() - quiet_since < 1.0 and time.monotonic() < deadline:
+            if ppk.ser.in_waiting:
+                ppk.ser.reset_input_buffer()
+                quiet_since = time.monotonic()
+            time.sleep(0.05)
+        try:
+            ppk.get_modifiers()
+            break
+        except UnicodeDecodeError:
+            print(f"PPK2 still streaming, retrying ({attempt + 1})")
+    else:
+        sys.exit("PPK2 wouldn't stop streaming; unplug and replug its USB cable.")
+    ppk.use_source_meter()
+    ppk.set_source_voltage(args.mv)
+    if args.cycle:
+        ppk.toggle_DUT_power("OFF")
+        time.sleep(3)
+    ppk.toggle_DUT_power("ON")
+    ppk.start_measuring()
+    print(f"PPK2 source {args.mv} mV, logging to {path}  (Ctrl-C to stop)")
+
+    bins, acc, acc_max, n_total = [], [], 0.0, 0
+    t0 = time.monotonic()
+    bin_end = BIN_S
+    live_next = LIVE_S
+    live = []
+    try:
+        with open(path, "w", newline="") as fh:
+            w = csv.writer(fh)
+            w.writerow(["t_s", "wall", "mean_mA", "max_mA"])
+            while True:
+                data = ppk.get_data()
+                if data != b"":
+                    samples, _ = ppk.get_samples(data)
+                    if samples:
+                        n_total += len(samples)
+                        acc.extend(samples)
+                now = time.monotonic() - t0
+                # Samples arrive in chunks; assign each chunk to the bin it closes.
+                while now >= bin_end:
+                    if acc:
+                        mean = statistics.fmean(acc) / 1000
+                        mx = max(acc) / 1000
+                        bins.append((bin_end, mean, mx))
+                        live.append(mean)
+                        w.writerow([f"{bin_end:.1f}", dt.datetime.now().strftime("%H:%M:%S.%f")[:-5],
+                                    f"{mean:.3f}", f"{mx:.1f}"])
+                    acc = []
+                    bin_end += BIN_S
+                if now >= live_next:
+                    fh.flush()
+                    if live:
+                        rate = n_total / now / 1000
+                        print(f"{dt.datetime.now():%H:%M:%S}  10s avg {statistics.fmean(live):7.2f} mA  "
+                              f"min {min(live):7.2f}  max {max(live):7.1f}  ({rate:.0f} kS/s)", flush=True)
+                    live = []
+                    live_next += LIVE_S
+                if args.minutes and now >= args.minutes * 60:
+                    break
+                time.sleep(0.01)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        ppk.stop_measuring()
+        if not args.keep_power:
+            ppk.toggle_DUT_power("OFF")
+        summarise(bins, args.wake_ma)
+        print(f"csv: {path}")
+        if not args.keep_power:
+            print("board power OFF (use --keep-power to leave it on)")
+
+
+if __name__ == "__main__":
+    main()
