@@ -88,8 +88,12 @@ struct HistPoint {
   int16_t cabinC10;   // cabin temperature x10; only with HP_CABIN
   uint8_t mode;
   uint8_t flags;
+  uint8_t battPct;    // fuel gauge %, 255 = none
+  uint8_t speedKmh;   // GPS speed of a fresh fix (capped at 254)
+  uint16_t awakeS;    // seconds awake this run when the point was taken
 };
-enum : uint8_t { HP_POS = 1, HP_EST = 2, HP_CABIN = 4 };
+// HP_STALE: the position is the last fix, but that fix is older than HIST_STALE_S.
+enum : uint8_t { HP_POS = 1, HP_EST = 2, HP_CABIN = 4, HP_STALE = 8 };
 
 struct RtcState {
   uint32_t magic;
@@ -116,6 +120,7 @@ struct RtcState {
   uint32_t fakeBoardUntil;
   bool modemRadioOff;  // CFUN=0 (on Wi-Fi, critical heat or shutdown)
   uint8_t modemPwr;    // how the modem is powered (MP_*), found once per cold boot
+  uint32_t sleepUntilEpoch;  // when the current deep sleep was due to end (0 = unknown)
   uint8_t failStreak;  // parked check-ins failed in a row
   bool anchorFixTried; // one GPS attempt at home to learn the parked spot after a restart
   HistPoint hist[HIST_BUF];  // unsent history points, oldest at histHead
@@ -136,7 +141,7 @@ static_assert(HIST_BUF <= 255, "histHead/histCount are uint8_t");
 // RTC_DATA_ATTR would be reloaded from the image on every restart. Power-on: garbage, caught by
 // the magic check. After a crash it is reset anyway (setup), in case it caused the crash.
 RTC_NOINIT_ATTR static RtcState rtc;
-static constexpr uint32_t RTC_MAGIC = 0xCA7C0DEC;  // bump when RtcState changes
+static constexpr uint32_t RTC_MAGIC = 0xCA7C0DED;  // bump when RtcState changes
 static constexpr uint32_t TRIP_VERSION = 1;
 
 static Mode mode = Mode::Parked;
@@ -149,6 +154,9 @@ static uint32_t fixMs = 0;  // millis() of a fix taken before the clock was set
 static float wakeBoardC = NAN;  // chip temperature at wake, before the modem warms it
 static bool networkUp = false;
 static bool gnssOn = false;
+static uint32_t gnssOnMs = 0;     // millis() when GNSS was last switched on
+static uint32_t lastFixMs = 0;    // millis() of the latest fresh fix (this run)
+static uint16_t gnssRestarts = 0; // GPS watchdog restarts this run
 static bool modemReady = false;  // UART open and modem answering
 static String wakeModemState;     // modem CFUN/GNSS/CSCLK as found at wake (power hunt)
 static uint32_t cfgRev = 0;        // settings revision; 0 = none saved on this device yet
@@ -701,6 +709,30 @@ static void setGnss(bool on) {
     return;
   }
   gnssOn = modem.gnssPower(on) ? on : gnssOn;
+  if (on && gnssOn) gnssOnMs = millis();
+}
+
+// Awake modes: if fixes stop, restart the receiver. A modem reset (e.g. a voltage dip on
+// battery) switches GNSS off without us knowing, and every report then repeats the last fix.
+// Trip test 2026-11-18: no fix for the whole 2 h drive home, from soon after USB was unplugged.
+static void gnssWatchdog() {
+  static uint32_t lastTryMs = 0;
+  if (!gnssOn || !modemReady) return;
+  uint32_t since = max(lastFixMs, gnssOnMs);
+  if (millis() - since < GNSS_WATCHDOG_S * 1000UL) return;
+  if (lastTryMs && millis() - lastTryMs < GNSS_WATCHDOG_S * 1000UL) return;
+  lastTryMs = millis();
+  String r;
+  at.cmd("AT+CGNSSPWR?", &r, 3000);
+  r.replace("\r", " ");
+  r.replace("\n", " ");
+  r.trim();
+  LOG("[gnss] no fix for %lus (%s): restarting GPS\n", (millis() - since) / 1000, r.c_str());
+  modem.gnssPower(false);
+  delay(500);
+  gnssOn = false;
+  setGnss(true);
+  gnssRestarts++;
 }
 
 static float distanceM(double lat1, double lon1, double lat2, double lon2) {
@@ -742,6 +774,7 @@ static void checkGpsMove(const GnssFix& f) {
 }
 
 static void storeFix(const GnssFix& f) {
+  lastFixMs = millis();
   checkGpsMove(f);
   rtc.lat = f.lat;
   rtc.lon = f.lon;
@@ -1142,7 +1175,11 @@ static void addHistory(JsonDocument& doc, const HistPoint& p) {
     h["lat"] = serialized(e6(p.latE6));
     h["lon"] = serialized(e6(p.lonE6));
     if (p.flags & HP_EST) h["est"] = true;
+    if (p.flags & HP_STALE) h["stale"] = true;
+    else if (p.speedKmh) h["kmh"] = p.speedKmh;
   }
+  if (p.battPct != 255) h["battPct"] = p.battPct;
+  h["awakeS"] = p.awakeS;
   h["mode"] = modeName((Mode)p.mode);
   if (p.flags & HP_CABIN) h["cabinC"] = serialized(String(p.cabinC10 / 10.0f, 1));
   if (p.battMv) h["battMv"] = p.battMv;
@@ -1222,6 +1259,7 @@ static bool report(bool pollCmd) {
   s["net"] = onWifi ? "wifi" : "cell";
   s["modemRadio"] = modemRadioName();
   s["modemPwr"] = modemPwrName();
+  if (gnssRestarts) s["gnssRestarts"] = gnssRestarts;
   if (onWifi) {
     s["wifiSsid"] = wifilink::ssid();
     s["wifiRssi"] = wifilink::rssi();
@@ -1262,6 +1300,10 @@ static bool report(bool pollCmd) {
       cur.latE6 = lround(rtc.lat * 1e6);
       cur.lonE6 = lround(rtc.lon * 1e6);
       cur.flags |= HP_POS;
+      // Trip test 2026-11-18: GPS stopped on the drive home and every report repeated the last
+      // fix, which looked like the car standing still. Mark positions that aren't fresh.
+      if (rtc.lastFixEpoch < 2 || now - rtc.lastFixEpoch > HIST_STALE_S) cur.flags |= HP_STALE;
+      else cur.speedKmh = (uint8_t)constrain(lroundf(rtc.speedKmh), 0, 254);
     } else if (rtc.trip.anchorSet) {
       cur.latE6 = lround(rtc.trip.anchorLat * 1e6);
       cur.lonE6 = lround(rtc.trip.anchorLon * 1e6);
@@ -1273,6 +1315,8 @@ static bool report(bool pollCmd) {
       cur.flags |= HP_CABIN;
     }
     if (hasBatt) cur.battMv = (uint16_t)mv;
+    cur.battPct = hasBatt ? (uint8_t)constrain(lroundf(pct), 0, 100) : 255;
+    cur.awakeS = (uint16_t)min<uint32_t>(millis() / 1000, 65535);
   }
   int backlog = min<int>(rtc.histCount, HIST_BATCH);
   for (int i = 0; i < backlog; i++) addHistory(doc, rtc.hist[(rtc.histHead + i) % HIST_BUF]);
@@ -1464,6 +1508,8 @@ static uint32_t fakeSleep(uint32_t seconds) {
   esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON);
   if (mask) esp_sleep_enable_ext1_wakeup(mask, ESP_EXT1_WAKEUP_ANY_LOW);
   if (timer) esp_sleep_enable_timer_wakeup((uint64_t)seconds * 1000000ULL);
+  uint32_t nowS = nowEpoch();
+  rtc.sleepUntilEpoch = nowS ? nowS + seconds : 0;
 
   LOG("[sleep] %s%s, %s, awake %lus\n", modeName(mode), radioOff ? " (radio off)" : "",
                 timer ? (String(seconds) + "s").c_str() : "until ignition", millis() / 1000);
@@ -1629,6 +1675,43 @@ static void parkedCheckIn() {
 }
 
 // ---------------------------------------------------------------------------
+// Motion confirmation (0.16)
+
+// A motion wake: keep watching the accelerometer (modem still off, ~40 mA) until motion repeats
+// MOTION_CONFIRM_EVENTS more times within MOTION_CONFIRM_S. A car pulling away keeps triggering
+// it; a knock on the desk or a door closing doesn't.
+static bool confirmMotion() {
+  sensors.armMotion(MOTION_THRESHOLD_MG);  // clears the latch, re-references the high-pass filter
+  uint8_t events = 0;
+  uint32_t t0 = millis();
+  while (millis() - t0 < MOTION_CONFIRM_S * 1000UL) {
+    esp_task_wdt_reset();
+    if (ignitionOn()) return true;
+    if (digitalRead(PIN_MOTION_INT) == LOW && sensors.motionLatched()) {
+      if (++events >= MOTION_CONFIRM_EVENTS) {
+        LOG("[motion] confirmed in %lus\n", (millis() - t0) / 1000);
+        return true;
+      }
+      delay(300);  // count bumps, not samples
+    }
+    delay(50);
+  }
+  LOG("[motion] only %u more event(s) in %lus: not a drive\n", events, MOTION_CONFIRM_S);
+  return false;
+}
+
+// While moving: true when the last MOTION_CONFIRM_EVENTS motion events all fell within
+// MOTION_CONFIRM_S, so someone bumping a parked car doesn't keep it "moving" for hours.
+static bool motionBurst() {
+  static uint32_t eventMs[MOTION_CONFIRM_EVENTS] = {};
+  static uint8_t next = 0;
+  eventMs[next] = millis() ? millis() : 1;
+  next = (next + 1) % MOTION_CONFIRM_EVENTS;
+  uint32_t oldest = eventMs[next];
+  return oldest && millis() - oldest <= MOTION_CONFIRM_S * 1000UL;
+}
+
+// ---------------------------------------------------------------------------
 
 void setup() {
   // Chip temperature first, before the modem and GNSS warm the board (A4).
@@ -1707,9 +1790,19 @@ void setup() {
     goToSleep(intervalFor(mode) ? intervalFor(mode) : FAILED_CHECKIN_RETRY_S);
   }
 
+  bool motionWake = (ext1 & (1ULL << PIN_MOTION_INT)) && !(ext1 & (1ULL << PIN_IGN_SENSE));
+  if (motionWake && !ignitionEffective() && !confirmMotion()) {
+    // A knock, not a drive: back to sleep until the check-in that was already due.
+    mode = (Mode)rtc.lastMode;
+    uint32_t now = nowEpoch();
+    if (now && rtc.sleepUntilEpoch > now + 30) goToSleep(rtc.sleepUntilEpoch - now);
+    LOG("[motion] check-in due anyway\n");
+    ext1 = 0;
+    cause = ESP_SLEEP_WAKEUP_TIMER;
+    motionWake = false;
+  }
   led(0, 0, 40);
-  if (ext1 & (1ULL << PIN_MOTION_INT)) {
-    sensors.motionLatched();
+  if (motionWake) {
     uint32_t now = nowEpoch();
     if (now) rtc.trip.movedUntilEpoch = now + MOVED_TRACK_S;
     movedAlert("moved");
@@ -1760,7 +1853,8 @@ void loop() {
   expireFakes();
   if (onWifi) useCell();  // awake modes use cellular (and the command stream)
 
-  if (mode == Mode::Moving && !ignitionEffective() && digitalRead(PIN_MOTION_INT) == LOW && sensors.motionLatched() && now) {
+  if (mode == Mode::Moving && !ignitionEffective() && digitalRead(PIN_MOTION_INT) == LOW && sensors.motionLatched() && now &&
+      motionBurst()) {
     rtc.trip.movedUntilEpoch = now + MOVED_TRACK_S;  // still moving: keep tracking
   }
 
@@ -1792,6 +1886,8 @@ void loop() {
   } else if (stream.healthy()) {
     stream.close();  // e.g. the board got hot while moved
   }
+
+  if (isAwakeMode(mode)) gnssWatchdog();
 
   if (lastReportMs == 0 || millis() - lastReportMs >= intervalFor(mode) * 1000UL) {
     lastReportMs = millis();

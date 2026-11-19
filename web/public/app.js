@@ -73,24 +73,31 @@ function splitTrips(points) {
   // A trip starts where the car was parked, not where the device first noticed it moving
   // (parked check-ins are 5-10+ min apart, so that can be several km down the road).
   let lastPos = null;       // last point with a position
-  let lastParkedT = null;   // time of the last parked check-in, with or without a position
+  let lastParked = null;    // the last parked check-in, with or without a position
+  // Every history row of the trip (for the table), including ones with no fresh position.
+  const lastT = (trip) => trip.rows[trip.rows.length - 1].t;
   for (const p of points) {
     if (!MOVING.has(p.mode)) {
       if (cur) { out.push(cur); cur = null; }
-      lastParkedT = p.t;
+      lastParked = p;
       if (p.lat != null) lastPos = p;
       continue;
     }
-    if (p.lat == null) continue;
-    if (cur && p.t - cur.pts[cur.pts.length - 1].t > TRIP_GAP_S) { out.push(cur); cur = null; }
+    if (cur && p.t - lastT(cur) > TRIP_GAP_S) { out.push(cur); cur = null; }
+    // Stale (the last fix repeated, GPS lost) or no position: a row in the table, not on the map.
+    const located = p.lat != null && !p.stale;
     if (!cur) {
-      cur = { pts: [] };
-      if (lastPos && lastParkedT != null && p.t - lastParkedT <= PARKED_LINK_S) {
+      if (!located) continue;
+      cur = { pts: [], rows: [] };
+      if (lastPos && lastParked && p.t - lastParked.t <= PARKED_LINK_S) {
         // Left somewhere between the last parked check-in and this point.
-        cur.pts.push({ lat: lastPos.lat, lon: lastPos.lon, t: lastParkedT, parked: true });
+        cur.pts.push({ lat: lastPos.lat, lon: lastPos.lon, t: lastParked.t, parked: true });
+        cur.rows.push({ ...lastParked, lat: lastPos.lat, lon: lastPos.lon, leadIn: true });
         cur.movingBy = p.t;
       }
     }
+    cur.rows.push(p);
+    if (!located) continue;
     cur.pts.push(p);
     lastPos = p;
   }
@@ -187,6 +194,90 @@ function renderTrips() {
     li.append(btn);
     list.append(li);
   });
+  renderTripTable();
+}
+
+// --- Trip table: every history row of the selected trip ---------------------------------
+const fmtNum = (v, d = 0) => (v == null || Number.isNaN(v) ? "" : Number(v).toFixed(d));
+const fullTime = (t) => new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+
+function tripRows(trip) {
+  // Distance and speed only between fresh positions; stale rows repeat the last fix.
+  let prev = null, total = 0;
+  return trip.rows.map((p) => {
+    const fresh = p.lat != null && !p.stale;
+    let step = null, calcKmh = null;
+    if (fresh && prev) {
+      step = distM(prev, p) / 1000;
+      total += step;
+      if (p.t > prev.t) calcKmh = (step * 3600) / (p.t - prev.t);
+    }
+    if (fresh) prev = p;
+    const note = p.leadIn ? "parked (trip start)" : p.stale ? "GPS lost: last fix repeated"
+      : p.est ? "saved parked spot" : p.lat == null ? "no position" : "";
+    return {
+      t: p.t, mode: p.leadIn ? "parked" : p.mode, lat: p.lat, lon: p.lon, step, total: fresh ? total : null,
+      kmh: p.kmh ?? (calcKmh != null ? Math.round(calcKmh) : null), kmhCalc: p.kmh == null && calcKmh != null,
+      battMv: p.battMv, battPct: p.battPct, cabinC: p.cabinC, awakeS: p.awakeS, note,
+    };
+  });
+}
+
+function renderTripTable() {
+  const card = $("tripDetail");
+  const trip = selectedTrip === null ? null : trips[selectedTrip];
+  card.hidden = !trip;
+  if (!trip) return;
+  const rows = tripRows(trip);
+  const stale = rows.filter((r) => r.note.startsWith("GPS lost")).length;
+  $("tripDetailTitle").textContent = `${dayFmt(trip.start)} ${timeFmt(trip.start)} → ${timeFmt(trip.end)}`;
+  $("tripDetailSummary").textContent = `${rows.length} points · ${trip.km.toFixed(1)} km` +
+    (stale ? ` · ${stale} with GPS lost (shown, not drawn)` : "");
+  const body = $("tripTable").querySelector("tbody");
+  body.replaceChildren();
+  for (const r of rows) {
+    const tr = document.createElement("tr");
+    if (r.note) tr.className = r.note.startsWith("GPS lost") ? "warn" : "muted";
+    const pos = r.lat == null ? "" : `${r.lat.toFixed(5)}, ${r.lon.toFixed(5)}`;
+    const cells = [
+      fullTime(r.t), r.mode, pos, fmtNum(r.step, 2), fmtNum(r.total, 1),
+      r.kmh == null ? "" : `${r.kmh}${r.kmhCalc ? "*" : ""}`,
+      fmtNum(r.battMv), fmtNum(r.battPct), fmtNum(r.cabinC, 1), fmtNum(r.awakeS), r.note,
+    ];
+    for (const c of cells) {
+      const td = document.createElement("td");
+      td.textContent = c;
+      tr.append(td);
+    }
+    if (r.lat != null) {
+      tr.classList.add("clickable");
+      tr.title = "Show on the map";
+      tr.onclick = () => {
+        map.setView([r.lat, r.lon], Math.max(map.getZoom(), 15));
+        L.popup().setLatLng([r.lat, r.lon]).setContent(`${fullTime(r.t)} · ${r.mode}${r.note ? ` · ${r.note}` : ""}`).openOn(map);
+        $("map").scrollIntoView({ behavior: "smooth", block: "center" });
+      };
+    }
+    body.append(tr);
+  }
+}
+
+function downloadTripCsv() {
+  const trip = selectedTrip === null ? null : trips[selectedTrip];
+  if (!trip) return;
+  const head = ["time", "mode", "lat", "lon", "step_km", "total_km", "kmh", "kmh_calculated", "batt_mv", "batt_pct", "cabin_c", "awake_s", "note"];
+  const lines = [head.join(",")];
+  for (const r of tripRows(trip)) {
+    lines.push([new Date(r.t * 1000).toISOString(), r.mode, r.lat ?? "", r.lon ?? "", fmtNum(r.step, 3), fmtNum(r.total, 3),
+      r.kmh ?? "", r.kmhCalc ? 1 : 0, r.battMv ?? "", r.battPct ?? "", r.cabinC ?? "", r.awakeS ?? "", `"${r.note}"`].join(","));
+  }
+  const url = URL.createObjectURL(new Blob([lines.join("\n") + "\n"], { type: "text/csv" }));
+  const a = document.createElement("a");
+  const d = new Date(trip.start * 1000);
+  a.href = url;
+  a.download = `trip-${d.toISOString().slice(0, 16).replace(/[:T]/g, "")}.csv`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function selectTrip(i) {
@@ -514,7 +605,11 @@ function startListening() {
     const pts = [];
     snap.forEach((c) => {
       const v = c.val();
-      pts.push({ t: parseInt(c.key, 10), lat: v.lat ?? null, lon: v.lon ?? null, mode: v.mode });
+      pts.push({
+        t: parseInt(c.key, 10), lat: v.lat ?? null, lon: v.lon ?? null, mode: v.mode,
+        battMv: v.battMv ?? null, battPct: v.battPct ?? null, cabinC: v.cabinC ?? null,
+        kmh: v.kmh ?? null, awakeS: v.awakeS ?? null, est: !!v.est, stale: !!v.stale,
+      });
     });
     setHistory(pts);
   });
@@ -549,6 +644,7 @@ async function sendCommand(action, extra = {}) {
 }
 
 $("allTrips").onclick = () => selectTrip(null);
+$("tripCsv").onclick = downloadTripCsv;
 $("ping").onclick = () => sendCommand("ping");
 $("locate").onclick = () => sendCommand("locate");
 $("setInterval").onclick = () => sendSetting("intervalS", Number($("interval").value));

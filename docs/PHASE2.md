@@ -137,3 +137,25 @@ Driven through modes with admin writes to `/cars/crz/cmd`, serial log captured.
 ## 2026-11-10: phase2-0.2
 - Added BMP280/BME280 cabin temperature (forced mode, sleeps at ~0.1 µA between readings). SHT40 is preferred if both are fitted. Status shows `cabinSensor`.
 - Added GPS movement detection (see above). Flashed and bench-checked: first fix set the anchor (34 sats, HDOP 0.9, `moveM` 0). Not yet tested by actually moving the car.
+
+## Trip test: 2026-11-17 to 19 (`phase2.5-0.15`, LIS2DH12 fitted, DIPs 1-3 off)
+Two-day trip, about 250 km each way, loose in the car. 716 history points.
+
+**Worked**
+- No reporting gaps: every minute while moving, every 5-10 min parked, Wi-Fi and cellular both.
+- Motion sensor started tracking as the car left (Tue 13:23). Outbound drive: 136 km, 102 of 106 points fresh fixes.
+- Low-battery mode below 3.55 V (Wed 08:43-12:44): hourly check-ins as designed.
+- About 2.5 MB of cellular data for the trip.
+
+**Problems**
+- **GPS lost for the whole drive home** (Wed from 15:31). Reports kept going every minute, but each repeated the last fix, so the page showed the car standing still. It started soon after USB was unplugged (the phone needed the car socket). Likely a modem reset on battery that switched GNSS off while the firmware still thought it was on.
+- **Battery drained fast parked overnight:** 3.94 → 3.55 V in 15 h (Tue 16:27 → Wed 07:43), roughly 60 % of a cell, where ~10 mA should use under 10 %. Check-ins were normal (~10 min apart, no motion). The cell is marked "NACCON 18650 2600mAh", a brand with no datasheet; its real capacity is probably far lower. History only had volts, so this can't be settled from the data.
+- **False "moved" alerts:** about 8 motion wakes at home with the car still. Each kept the board awake on cellular for 10 min (~13 mAh on battery). A single bump over 128 mg was enough.
+
+## Firmware `phase2.5-0.16` (2026-11-19)
+- **Motion confirmation:** a motion wake first watches the accelerometer for up to 30 s with the modem still off. Only 3 more motion events count as a drive (alert + tracking); otherwise it goes back to sleep until the check-in already due. While moving, only a burst of 3 events within 30 s extends tracking, so bumps on a parked car don't keep it awake.
+- **GPS watchdog:** in awake modes, no fix for 3 min → log `CGNSSPWR?`, restart GNSS. `gnssRestarts` in status.
+- **History points** add `battPct` (fuel gauge), `awakeS` (seconds awake this run), `kmh` (fresh fixes) and `stale: true` when the position is the last fix but older than 3 min.
+- **Page:** selecting a trip shows a table of every history row in it (time, mode, position, step/total km, speed, battery mV and %, cabin °C, awake s, note), with stale rows shown but not drawn on the map. Tap a row to show it on the map; "Download CSV" saves the table.
+
+**To do:** confirm real cell capacity from `battPct` over a parked day (or replace with a known cell, e.g. Molicel P28A / Samsung 35E / LG MJ1).

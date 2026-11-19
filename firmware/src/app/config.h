@@ -9,7 +9,7 @@
 #define SECRETS_CONFIGURED 0
 #endif
 
-#define FW_VERSION "phase2.5-0.15"
+#define FW_VERSION "phase2.5-0.16"
 
 // States
 //   MOVING    ignition on (page "driving" counts as on), or moved without it (until 10 min after
@@ -40,6 +40,12 @@ constexpr int GPS_MIN_SATS = 4;
 constexpr float GPS_MAX_HDOP = 4.0f;
 
 constexpr uint16_t MOTION_THRESHOLD_MG = 128;  // LIS2DH12 wake threshold; tune in the car
+// A motion wake is only a move once it keeps going: this many more motion events within the
+// window (no modem, ~40 mA). Trip test 2026-11-18: single bumps indoors gave 8 false "moved".
+constexpr uint8_t MOTION_CONFIRM_EVENTS = 3;
+constexpr uint32_t MOTION_CONFIRM_S = 30;
+constexpr uint32_t GNSS_WATCHDOG_S = 180;        // awake modes: no fix this long -> restart GPS
+constexpr uint32_t HIST_STALE_S = 180;           // history: a last fix older than this is "stale"
 constexpr uint32_t GNSS_FIX_TIMEOUT_S = 45;     // parked check-in: give up on a fix after this
 constexpr uint32_t PARKED_AWAKE_LIMIT_S = 150;  // parked check-in: never stay awake longer
 constexpr uint32_t FAILED_CHECKIN_RETRY_S = 120;

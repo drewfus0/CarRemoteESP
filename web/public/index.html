@@ -39,6 +39,14 @@
   button.trip .when { font-weight: 600; }
   button.trip.selected { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
   .swatch { width: 14px; height: 14px; border-radius: 4px; flex: none; }
+  .table-wrap { overflow: auto; max-height: 420px; border: 1px solid var(--border); border-radius: 8px; }
+  #tripTable { border-collapse: collapse; width: 100%; font-size: 13px; font-variant-numeric: tabular-nums; }
+  #tripTable th, #tripTable td { padding: 5px 8px; text-align: left; white-space: nowrap; border-bottom: 1px solid var(--border); }
+  #tripTable th { position: sticky; top: 0; background: var(--card); font-weight: 600; z-index: 1; }
+  #tripTable tr.muted td { color: var(--muted); }
+  #tripTable tr.warn td { color: #b45309; }
+  #tripTable tr.clickable { cursor: pointer; }
+  #tripTable tr.clickable:hover td { background: color-mix(in srgb, var(--accent) 8%, transparent); }
   button, select { font: inherit; padding: 8px 14px; border-radius: 8px; border: 1px solid var(--border);
                    background: var(--card); color: var(--text); cursor: pointer; }
   button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
@@ -104,6 +112,20 @@
       </div>
       <p class="muted" style="margin:6px 0 8px">Arrows show the direction of travel; hollow dot = start, filled dot = end. Tap a trip to show only that one.</p>
       <ul id="tripList"></ul>
+    </section>
+
+    <section class="card" id="tripDetail" hidden>
+      <div class="row" style="justify-content:space-between">
+        <h2 style="margin:0">Trip <span id="tripDetailTitle"></span></h2>
+        <button id="tripCsv">Download CSV</button>
+      </div>
+      <p class="muted" style="margin:6px 0 8px"><span id="tripDetailSummary"></span>. Tap a row to show it on the map. Speed is from GPS; * = worked out from the distance between points.</p>
+      <div class="table-wrap">
+        <table id="tripTable">
+          <thead><tr><th>Time</th><th>Mode</th><th>Position</th><th>Step km</th><th>Total km</th><th>km/h</th><th>Batt mV</th><th>Batt %</th><th>Cabin °C</th><th>Awake s</th><th>Note</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
     </section>
 
     <section class="card">
