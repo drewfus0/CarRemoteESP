@@ -9,7 +9,7 @@
 #define SECRETS_CONFIGURED 0
 #endif
 
-#define FW_VERSION "phase2.5-0.16"
+#define FW_VERSION "phase2.5-0.17"
 
 // States
 //   MOVING    ignition on (page "driving" counts as on), or moved without it (until 10 min after
@@ -44,6 +44,14 @@ constexpr uint16_t MOTION_THRESHOLD_MG = 128;  // LIS2DH12 wake threshold; tune 
 // window (no modem, ~40 mA). Trip test 2026-11-18: single bumps indoors gave 8 false "moved".
 constexpr uint8_t MOTION_CONFIRM_EVENTS = 3;
 constexpr uint32_t MOTION_CONFIRM_S = 30;
+// The accelerometer only signals motion that stays over the threshold this many samples in a
+// row (10 Hz, so 1 = over 100 ms), so a single knock doesn't wake the board at all. Tune in the car.
+constexpr uint8_t MOTION_DURATION_SAMPLES = 1;
+constexpr uint32_t GNSS_RETRY_S = 30;            // awake modes: GPS off when it should be on -> retry
+// Battery under radio load: a reading below the resting one only counts for mode decisions once
+// it has stayed lower this long (the highest reading in that time is used). Trip test 2026-11-18.
+constexpr uint32_t BATT_SAG_CONFIRM_S = 180;
+constexpr uint32_t MODEM_BOOT_GRACE_MS = 30000;  // ignore the boot banner this long after our own power-on
 constexpr uint32_t GNSS_WATCHDOG_S = 180;        // awake modes: no fix this long -> restart GPS
 constexpr uint32_t HIST_STALE_S = 180;           // history: a last fix older than this is "stale"
 constexpr uint32_t GNSS_FIX_TIMEOUT_S = 45;     // parked check-in: give up on a fix after this

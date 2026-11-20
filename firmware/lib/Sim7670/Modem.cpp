@@ -34,6 +34,7 @@ bool Modem::begin(uint32_t timeoutMs) {
   if (!ok) return false;
   at_.cmd("ATE0");
   at_.cmd("AT+CMEE=2");
+  at_.rebooted = false;  // a boot banner seen while starting it up is expected
   return true;
 }
 

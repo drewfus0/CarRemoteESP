@@ -80,7 +80,7 @@ struct Counters {
 // State kept through deep sleep (cleared on power loss). Plain data only: RTC variables with
 // constructors would be re-initialised on every wake.
 // One history point, kept while reports fail so a weak-signal stretch doesn't leave a gap in
-// the trip. 16 bytes, so the buffer fits easily in RTC memory (survives deep sleep).
+// the trip. 24 bytes, so the buffer fits easily in RTC memory (survives deep sleep).
 struct HistPoint {
   uint32_t t;
   int32_t latE6, lonE6;
@@ -91,6 +91,7 @@ struct HistPoint {
   uint8_t battPct;    // fuel gauge %, 255 = none
   uint8_t speedKmh;   // GPS speed of a fresh fix (capped at 254)
   uint16_t awakeS;    // seconds awake this run when the point was taken
+  uint16_t battRestMv;  // battery voltage used for mode decisions (see decisionMv), 0 = none
 };
 // HP_STALE: the position is the last fix, but that fix is older than HIST_STALE_S.
 enum : uint8_t { HP_POS = 1, HP_EST = 2, HP_CABIN = 4, HP_STALE = 8 };
@@ -141,7 +142,7 @@ static_assert(HIST_BUF <= 255, "histHead/histCount are uint8_t");
 // RTC_DATA_ATTR would be reloaded from the image on every restart. Power-on: garbage, caught by
 // the magic check. After a crash it is reset anyway (setup), in case it caused the crash.
 RTC_NOINIT_ATTR static RtcState rtc;
-static constexpr uint32_t RTC_MAGIC = 0xCA7C0DED;  // bump when RtcState changes
+static constexpr uint32_t RTC_MAGIC = 0xCA7C0DEE;  // bump when RtcState changes
 static constexpr uint32_t TRIP_VERSION = 1;
 
 static Mode mode = Mode::Parked;
@@ -157,6 +158,9 @@ static bool gnssOn = false;
 static uint32_t gnssOnMs = 0;     // millis() when GNSS was last switched on
 static uint32_t lastFixMs = 0;    // millis() of the latest fresh fix (this run)
 static uint16_t gnssRestarts = 0; // GPS watchdog restarts this run
+static uint16_t modemReboots = 0; // modem restarts we didn't ask for, this run
+static uint32_t modemOnMs = 0;    // millis() when GPIO21 last powered the modem
+static int restMv = 0;            // battery mV for mode decisions (see decisionMv)
 static bool modemReady = false;  // UART open and modem answering
 static String wakeModemState;     // modem CFUN/GNSS/CSCLK as found at wake (power hunt)
 static uint32_t cfgRev = 0;        // settings revision; 0 = none saved on this device yet
@@ -512,9 +516,38 @@ static uint32_t intervalFor(Mode m) {
   return s;
 }
 
+// Battery voltage for mode decisions. With the modem powered and its radio on, a weak cell sags
+// well below its resting voltage while transmitting (suspected in the trip test 2026-11-18, when
+// the car went into low_batt), so a lower loaded reading only counts once it has stayed lower for
+// BATT_SAG_CONFIRM_S, and then the highest reading in that window is used. With the modem off
+// (or radio off) the reading is taken as it is.
+static bool modemLoaded();
+static int decisionMv() {
+  int mv = batteryMv();
+  if (!mv || fakeBattActive()) return mv;
+  static uint32_t lowSinceMs = 0;
+  static int windowMax = 0;
+  if (!modemLoaded() || !restMv || mv >= restMv) {
+    restMv = mv;
+    lowSinceMs = 0;
+    return mv;
+  }
+  if (!lowSinceMs) {
+    lowSinceMs = millis() ? millis() : 1;
+    windowMax = mv;
+  }
+  windowMax = max(windowMax, mv);
+  if (millis() - lowSinceMs >= BATT_SAG_CONFIRM_S * 1000UL) {
+    LOG("[batt] loaded for %lus: %d -> %d mV\n", (unsigned long)BATT_SAG_CONFIRM_S, restMv, windowMax);
+    restMv = windowMax;
+    lowSinceMs = 0;
+  }
+  return restMv;
+}
+
 static Mode decideMode() {
   if (ignitionEffective()) return Mode::Moving;
-  int mv = batteryMv();
+  int mv = decisionMv();
   if (mv) {
     bool wasShutdown = (Mode)rtc.lastMode == Mode::Shutdown;
     if (mv < SHUTDOWN_MV + (wasShutdown ? BATT_HYSTERESIS_MV : 0)) {
@@ -609,6 +642,7 @@ static bool modemUp() {
     if (!modemPoweredHere) {
       modemPin(true);
       modemPoweredHere = true;
+      modemOnMs = millis() ? millis() : 1;
       rtc.modemRadioOff = false;  // a fresh boot starts with the radio on
       gnssOn = false;
       networkUp = false;
@@ -632,6 +666,12 @@ static bool modemUp() {
 static const char* modemRadioName() {
   if (rtc.modemPwr == MP_GPIO && !modemPoweredHere) return "power off";
   return rtc.modemRadioOff ? "off" : "on";
+}
+
+// Modem powered with its radio on: battery readings may be sagging under transmit current.
+static bool modemLoaded() {
+  if (rtc.modemPwr == MP_GPIO) return modemPoweredHere && !rtc.modemRadioOff;
+  return modemReady && !rtc.modemRadioOff;
 }
 
 // Before deep sleep or a restart (GPIO mode): shut the modem down cleanly, then cut its supply.
@@ -733,6 +773,39 @@ static void gnssWatchdog() {
   gnssOn = false;
   setGnss(true);
   gnssRestarts++;
+}
+
+// Awake modes: GPS should be on. If switching it on failed (modem not answering yet, or the
+// watchdog's own restart failed), nothing else would try again, so retry every GNSS_RETRY_S.
+static void gnssKeepOn() {
+  static uint32_t lastTryMs = 0;
+  if (gnssOn) return;
+  if (lastTryMs && millis() - lastTryMs < GNSS_RETRY_S * 1000UL) return;
+  lastTryMs = millis() ? millis() : 1;
+  setGnss(true);
+  LOG("[gnss] was off in an awake mode: %s\n", gnssOn ? "switched on" : "still off");
+}
+
+// The modem printed its boot banner without us powering it up: it restarted by itself (likely a
+// supply dip on battery; trip test 2026-11-18). Its GNSS is off, echo is back on and the data
+// context and TLS service are gone, so restore them now instead of waiting for the watchdogs.
+static void checkModemReboot() {
+  if (!at.rebooted) return;
+  at.rebooted = false;
+  if (!modemReady) return;
+  if (modemOnMs && millis() - modemOnMs < MODEM_BOOT_GRACE_MS) return;  // our own power-on
+  modemReboots++;
+  int mv = batteryMv();
+  LOG("[modem] restarted by itself (battery %d mV): restoring\n", mv);
+  at.cmd("ATE0");
+  at.cmd("AT+CMEE=2");
+  stream.close();
+  tls.reset();
+  streamTls.reset();
+  networkUp = false;
+  rtc.modemRadioOff = false;
+  gnssOn = false;
+  if (isAwakeMode(mode)) setGnss(true);
 }
 
 static float distanceM(double lat1, double lon1, double lat2, double lon2) {
@@ -1183,6 +1256,7 @@ static void addHistory(JsonDocument& doc, const HistPoint& p) {
   h["mode"] = modeName((Mode)p.mode);
   if (p.flags & HP_CABIN) h["cabinC"] = serialized(String(p.cabinC10 / 10.0f, 1));
   if (p.battMv) h["battMv"] = p.battMv;
+  if (p.battRestMv && p.battRestMv != p.battMv) h["battRestMv"] = p.battRestMv;
 }
 
 // One write with everything: status, history, alerts, plus the latest command's ack and the
@@ -1260,6 +1334,8 @@ static bool report(bool pollCmd) {
   s["modemRadio"] = modemRadioName();
   s["modemPwr"] = modemPwrName();
   if (gnssRestarts) s["gnssRestarts"] = gnssRestarts;
+  if (modemReboots) s["modemReboots"] = modemReboots;
+  if (restMv) s["battRestMv"] = restMv;
   if (onWifi) {
     s["wifiSsid"] = wifilink::ssid();
     s["wifiRssi"] = wifilink::rssi();
@@ -1315,6 +1391,7 @@ static bool report(bool pollCmd) {
       cur.flags |= HP_CABIN;
     }
     if (hasBatt) cur.battMv = (uint16_t)mv;
+    cur.battRestMv = (uint16_t)restMv;
     cur.battPct = hasBatt ? (uint8_t)constrain(lroundf(pct), 0, 100) : 255;
     cur.awakeS = (uint16_t)min<uint32_t>(millis() / 1000, 65535);
   }
@@ -1403,7 +1480,7 @@ static uint32_t fakeSleep(uint32_t seconds) {
   setGnss(false);
   tls.close();
   stream.setLink(wifiStreamLink);
-  if (sensors.hasMotion()) sensors.armMotion(MOTION_THRESHOLD_MG);
+  if (sensors.hasMotion()) sensors.armMotion(MOTION_THRESHOLD_MG, MOTION_DURATION_SAMPLES);
   led(8, 0, 8);  // dim purple: live
   const String cmdPath = CAR_PATH + "/cmd";
   uint32_t t0 = millis(), checkMs = t0, logMs = 0;
@@ -1489,7 +1566,7 @@ static uint32_t fakeSleep(uint32_t seconds) {
   // Wake on ignition, but not if it's already on (that would wake us straight away).
   if ((override_ != Override::Parked || shutdown) && !ignitionOn()) mask |= 1ULL << PIN_IGN_SENSE;
   if (sensors.hasMotion() && !shutdown && !radioOff) {
-    sensors.armMotion(MOTION_THRESHOLD_MG);
+    sensors.armMotion(MOTION_THRESHOLD_MG, MOTION_DURATION_SAMPLES);
     mask |= 1ULL << PIN_MOTION_INT;
   }
   for (int pin : {PIN_IGN_SENSE, PIN_MOTION_INT}) {
@@ -1681,7 +1758,7 @@ static void parkedCheckIn() {
 // MOTION_CONFIRM_EVENTS more times within MOTION_CONFIRM_S. A car pulling away keeps triggering
 // it; a knock on the desk or a door closing doesn't.
 static bool confirmMotion() {
-  sensors.armMotion(MOTION_THRESHOLD_MG);  // clears the latch, re-references the high-pass filter
+  sensors.armMotion(MOTION_THRESHOLD_MG, MOTION_DURATION_SAMPLES);  // clears the latch, re-references the high-pass filter
   uint8_t events = 0;
   uint32_t t0 = millis();
   while (millis() - t0 < MOTION_CONFIRM_S * 1000UL) {
@@ -1887,7 +1964,11 @@ void loop() {
     stream.close();  // e.g. the board got hot while moved
   }
 
-  if (isAwakeMode(mode)) gnssWatchdog();
+  checkModemReboot();
+  if (isAwakeMode(mode)) {
+    gnssKeepOn();
+    gnssWatchdog();
+  }
 
   if (lastReportMs == 0 || millis() - lastReportMs >= intervalFor(mode) * 1000UL) {
     lastReportMs = millis();

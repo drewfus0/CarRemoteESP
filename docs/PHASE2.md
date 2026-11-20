@@ -159,3 +159,12 @@ Two-day trip, about 250 km each way, loose in the car. 716 history points.
 - **Page:** selecting a trip shows a table of every history row in it (time, mode, position, step/total km, speed, battery mV and %, cabin °C, awake s, note), with stale rows shown but not drawn on the map. Tap a row to show it on the map; "Download CSV" saves the table.
 
 **To do:** confirm real cell capacity from `battPct` over a parked day (or replace with a known cell, e.g. Molicel P28A / Samsung 35E / LG MJ1).
+
+## Firmware `phase2.5-0.17` (2026-11-20): gaps in the 0.16 fixes
+Not built or flashed yet.
+- **GPS kept on while driving:** 0.16's watchdog only acted while the firmware believed GPS was on. If switching it on failed once (modem slow at wake, or the watchdog's own restart), GPS stayed off for the rest of the awake run. In awake modes GPS is now retried every 30 s (`GNSS_RETRY_S`) whenever it's off.
+- **Modem restart detection:** the modem's boot banner (`RDY` / `*ATREADY`) is now noticed when we didn't power it up (30 s grace after our own power-on). The device logs `[modem] restarted by itself (battery N mV)`, restores echo-off, drops the data link and TLS service, and turns GPS straight back on. `modemReboots` in status. This should confirm or rule out the "modem reset on battery" theory for the lost drive home.
+- **Battery for mode decisions:** with the modem powered and its radio on, a weak cell sags under transmit current. A lower reading now only counts for low_batt/shutdown after it has stayed lower for 3 min (`BATT_SAG_CONFIRM_S`), using the highest reading in that window; with the modem off it's taken as read. Status and history add `battRestMv` (history only when it differs from `battMv`); the trip CSV has a `batt_rest_mv` column.
+- **Accelerometer duration filter:** INT1 only fires for motion over the threshold for more than one sample (`MOTION_DURATION_SAMPLES` = 1, 100 ms at 10 Hz), so a single knock doesn't wake the board at all. Applies to motion while driving too: if drives stop extending tracking, set it to 0.
+
+**To check on the next drive:** `gnssRestarts` / `modemReboots` in status and `[gnss]` / `[modem]` lines in the log, especially after unplugging USB; no stale rows in the trip table; no false `moved` alerts parked; `battRestMv` vs `battMv` over a cellular check-in.

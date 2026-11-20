@@ -52,6 +52,11 @@ bool AtPort::handleUrc(const String& line) {
     if (session >= 0 && session < TLS_SESSIONS) tlsPeerClosed[session] = true;
     return true;
   }
+  if (line == "RDY" || line.startsWith("*ATREADY")) {
+    rebooted = true;
+    if (verbose) Serial.printf("  < %s (modem boot)\n", line.c_str());
+    return true;
+  }
   return line.startsWith("+CCHSEND:") || line.startsWith("+CCHEVENT:");
 }
 

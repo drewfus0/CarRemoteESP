@@ -218,7 +218,7 @@ function tripRows(trip) {
     return {
       t: p.t, mode: p.leadIn ? "parked" : p.mode, lat: p.lat, lon: p.lon, step, total: fresh ? total : null,
       kmh: p.kmh ?? (calcKmh != null ? Math.round(calcKmh) : null), kmhCalc: p.kmh == null && calcKmh != null,
-      battMv: p.battMv, battPct: p.battPct, cabinC: p.cabinC, awakeS: p.awakeS, note,
+      battMv: p.battMv, battRestMv: p.battRestMv ?? p.battMv, battPct: p.battPct, cabinC: p.cabinC, awakeS: p.awakeS, note,
     };
   });
 }
@@ -265,11 +265,11 @@ function renderTripTable() {
 function downloadTripCsv() {
   const trip = selectedTrip === null ? null : trips[selectedTrip];
   if (!trip) return;
-  const head = ["time", "mode", "lat", "lon", "step_km", "total_km", "kmh", "kmh_calculated", "batt_mv", "batt_pct", "cabin_c", "awake_s", "note"];
+  const head = ["time", "mode", "lat", "lon", "step_km", "total_km", "kmh", "kmh_calculated", "batt_mv", "batt_rest_mv", "batt_pct", "cabin_c", "awake_s", "note"];
   const lines = [head.join(",")];
   for (const r of tripRows(trip)) {
     lines.push([new Date(r.t * 1000).toISOString(), r.mode, r.lat ?? "", r.lon ?? "", fmtNum(r.step, 3), fmtNum(r.total, 3),
-      r.kmh ?? "", r.kmhCalc ? 1 : 0, r.battMv ?? "", r.battPct ?? "", r.cabinC ?? "", r.awakeS ?? "", `"${r.note}"`].join(","));
+      r.kmh ?? "", r.kmhCalc ? 1 : 0, r.battMv ?? "", r.battRestMv ?? "", r.battPct ?? "", r.cabinC ?? "", r.awakeS ?? "", `"${r.note}"`].join(","));
   }
   const url = URL.createObjectURL(new Blob([lines.join("\n") + "\n"], { type: "text/csv" }));
   const a = document.createElement("a");
@@ -607,7 +607,7 @@ function startListening() {
       const v = c.val();
       pts.push({
         t: parseInt(c.key, 10), lat: v.lat ?? null, lon: v.lon ?? null, mode: v.mode,
-        battMv: v.battMv ?? null, battPct: v.battPct ?? null, cabinC: v.cabinC ?? null,
+        battMv: v.battMv ?? null, battRestMv: v.battRestMv ?? null, battPct: v.battPct ?? null, cabinC: v.cabinC ?? null,
         kmh: v.kmh ?? null, awakeS: v.awakeS ?? null, est: !!v.est, stale: !!v.stale,
       });
     });
