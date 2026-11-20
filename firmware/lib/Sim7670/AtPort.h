@@ -31,6 +31,10 @@ class AtPort {
   String tlsRx[TLS_SESSIONS];
   bool tlsPeerClosed[TLS_SESSIONS] = {false, false};
 
+  // Set when the modem prints its boot banner ("RDY" / "*ATREADY:"), i.e. it restarted. Modem::begin()
+  // clears it, so only a restart we didn't ask for stays set (e.g. a supply dip on battery).
+  bool rebooted = false;
+
  private:
   bool readLine(String& line, uint32_t deadline);
   bool handleUrc(const String& line);

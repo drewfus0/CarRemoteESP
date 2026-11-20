@@ -171,7 +171,7 @@ bool Sensors::readCabin(float& c, float& rh) {
   return true;
 }
 
-void Sensors::armMotion(uint16_t thresholdMg) {
+void Sensors::armMotion(uint16_t thresholdMg, uint8_t durationSamples) {
   if (!accelAddr_) return;
   write8(accelAddr_, LIS_CTRL1, 0x2F);  // 10 Hz, low-power mode, X/Y/Z on (~6 uA)
   write8(accelAddr_, LIS_CTRL2, 0x01);  // high-pass filter on INT1: ignore gravity/orientation
@@ -180,7 +180,7 @@ void Sensors::armMotion(uint16_t thresholdMg) {
   write8(accelAddr_, LIS_CTRL5, 0x08);  // latch INT1 until INT1_SRC is read
   write8(accelAddr_, LIS_CTRL6, 0x02);  // INT pins active-low
   write8(accelAddr_, LIS_INT1_THS, constrain(thresholdMg / 16, 1, 127));  // 16 mg/LSB at 2 g
-  write8(accelAddr_, LIS_INT1_DUR, 0);
+  write8(accelAddr_, LIS_INT1_DUR, durationSamples > 127 ? 127 : durationSamples);  // samples (1/ODR) over the threshold
   uint8_t ref;
   read8(accelAddr_, LIS_REFERENCE, ref);  // resets the high-pass filter to the current position
   write8(accelAddr_, LIS_INT1_CFG, 0x2A);  // OR of X/Y/Z high events

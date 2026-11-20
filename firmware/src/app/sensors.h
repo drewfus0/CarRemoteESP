@@ -22,7 +22,7 @@ class Sensors {
 
   // Configures the LIS2DH12 to pull INT1 low (latched) when acceleration changes by more than
   // `thresholdMg`. Clears any pending event.
-  void armMotion(uint16_t thresholdMg);
+  void armMotion(uint16_t thresholdMg, uint8_t durationSamples = 0);
 
   // True if a motion event latched since the last call; clears the latch.
   bool motionLatched();
