@@ -131,11 +131,25 @@ The ESP32 reads `VCAR` and drives `CAR_EN`:
 | **PARKED_STILL** | Parked, no motion | Heartbeat (temp, battery, command poll) every **10 min**. **No GNSS**: position hasn't changed. |
 | **PARKED_MOVED** | Motion interrupt while parked & IGN off | GNSS on, report every 60 s for 10 min, raise a "car moved" alert, then return to STILL |
 | **LOW_BATT** | 18650 < 3.55 V | Heartbeat every 60 min, no BLE, GNSS only on motion |
-| **SHUTDOWN** | 18650 < 3.35 V | Modem off, deep sleep; wake **only** on IGN |
+| **SHUTDOWN** | 18650 < 3.35 V | Modem off, deep sleep; wake on IGN, or every 6 h to re-check the cell (no network unless it recovered) |
 
 You asked for a location every 5–10 min while parked. Gating GNSS on motion gives you that in effect (the position is known to be unchanged) for a fraction of the power.
 
-### 3.3 Budget *(est., Cat-1 SIM7670G; verify in Phase 2)*
+### 3.3 Budget
+
+**Measured 2026-11-15/16 (PPK2, `phase2.5-0.15`, details in PHASE2.md):** DIPs 1–3 (CAM, HUB, 4G) off, 4 (USB) on, camera unplugged, modem powered from GPIO21 only during check-ins.
+
+| Item | Measured |
+|---|---|
+| Board floor in deep sleep (LEDs, regulator, USB chips; ESP32 ruled out) | ~7.9 mA |
+| Wi-Fi check-in at home (~3.4 s awake) | 0.053 mAh |
+| Cellular check-in (modem power-up, attach, report ~0.32 mAh + 45 s GPS try ~0.48 mAh) | ~0.8 mAh |
+| **PARKED_STILL on Wi-Fi, 10-min interval** | **~8.3 mA ≈ 200 mAh/day (~15 days / 3000 mAh)** |
+| **PARKED_STILL on cellular, 10-min interval** | **~12.8 mA ≈ 310 mAh/day (~10 days)** |
+
+The floor is board hardware, not the firmware, so the original ~1 mA sleep estimate below was optimistic; the per-cycle cost came in under the estimate. The estimate is kept for reference.
+
+*Original estimate (Cat-1 SIM7670G):*
 
 Per 10-min heartbeat cycle with the modem powered off between cycles:
 
@@ -289,8 +303,8 @@ Threats: someone writes a command to Firebase (stolen Firebase creds, misconfigu
 |---|---|---|
 | **0. Bench bring-up** | Board + SIM + antennas on USB. AT terminal. | **Done 2026-11-09:** all checks pass (see PHASE0.md). GNSS fix outdoors (`AT+CGNSSPWR=1`, `AT+CGNSSINFO`). Chip variant confirmed (§0.2). |
 | **1. Cloud pipeline** | Firebase project, rules, device user, HTTPS PATCH/GET via modem. Static page with map. See PHASE1.md. **Core loop working 2026-11-09:** live status on carremote-crz.web.app, ping → pong. | Page shows live position/temp from the bench, updated every minute. |
-| **2. Power** | Deep-sleep cycle, modes, motion wake, PPK2 measurements. See PHASE2.md. **Firmware done and bench-tested 2026-11-09;** current measurements and sensors pending parts. | Measured PARKED_STILL average current recorded here. 7-day bench run on the 18650 with logs. |
-| **2.5 Improvements** | No new hardware: LED off in sleep, trip state kept through power loss, cabin heat alert, board heat protection, debug commands (diag/reboot/fake battery/fake board temp), command stream in moved mode. **Part 2:** Wi-Fi check-ins when parked (modem radio off at home), remote log, OTA updates with rollback, for untethered testing. See PHASE2_5.md. **Built and mostly bench-tested 2026-11-10** (phase2.5-0.1); a few manual checks left. | Every item's test passes and is recorded in PHASE2_5.md. |
+| **2. Power** | Deep-sleep cycle, modes, motion wake, PPK2 measurements. See PHASE2.md. **Firmware done and bench-tested 2026-11-09;** current measured 2026-11-15/16 with the PPK2 (§3.3: ~8.3 mA parked on Wi-Fi, ~12.8 mA on cellular). LIS2DH12 motion wake and BME280 fitted. ⏳ 7-day run blocked: the current 18650 ("NACCON 2600") went 83 → 2 % in ~17 h parked, far beyond the measured budget; check the real current in series with the cell (PPK2 ampere mode), likely replace the cell. ⏳ PC817 ignition input not wired yet. | Measured PARKED_STILL average current recorded here. 7-day bench run on the 18650 with logs. |
+| **2.5 Improvements** | No new hardware: LED off in sleep, trip state kept through power loss, cabin heat alert, board heat protection, debug commands (diag/reboot/fake battery/fake board temp), command stream in moved mode. **Part 2:** Wi-Fi check-ins when parked (modem radio off at home), remote log, OTA updates with rollback, for untethered testing. See PHASE2_5.md. **Built 2026-11-10** (phase2.5-0.1), now at phase2.5-0.16 (also GPIO21 modem power, motion confirmation, GPS watchdog, trip table). All Part 1 manual checks passed by 2026-11-21. Left: moved-alert suppression across a power cut with a real move (A2), `moved_wifi` with the router off, OTA corrupt chunk / power cut. | Every item's test passes and is recorded in PHASE2_5.md. |
 | **3. Fob interface (bench)** | Fob mod (§2.2), PhotoMOS drive, fob power gating. | 100 lock/unlock presses near the car with 100 % response. Fob draws 0 µA when idle. |
 | **4. Security** | Enrolment, signing in browser, verification on device, seq/exp, rate limits. | Replayed, expired, modified and unsigned commands all refused (write test cases for each). |
 | **5. In-car trial (boot)** | Powered from the 12 V accessory socket via a USB-C adapter. GNSS antenna on the parcel shelf. | 2 weeks unattended: no lock-ups, commands work within one interval, battery behaves per budget. |
