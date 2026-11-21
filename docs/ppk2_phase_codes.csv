@@ -1,0 +1,14 @@
+code,D3,D2,D1,D0,phase,led,meaning
+0,0,0,0,0,Off,off,deep sleep / LED off (pins held low in sleep)
+1,0,0,0,1,Boot,dim white,woke up; before any radio work
+2,0,0,1,0,Wifi,cyan,connecting to a known Wi-Fi network
+3,0,0,1,1,Lte,blue,modem power-up and LTE attach
+4,0,1,0,0,Gnss,yellow,waiting for a GNSS fix
+5,0,1,0,1,Send,white,writing the report to Firebase
+6,0,1,1,0,Ota,magenta blinking,downloading/installing an update
+7,0,1,1,1,Live,dim purple,live (fake sleep) debug mode
+8,1,0,0,0,Ok,green 1 blink,report sent over Wi-Fi
+9,1,0,0,1,OkCell,green + blue blip,report sent over cellular
+10,1,0,1,0,Queued,yellow 2 blinks,report failed; point kept for the next one
+11,1,0,1,1,Fail,red 2 blinks,report failed; nothing kept (no clock yet)
+12,1,1,0,0,LowBatt,red 3 quick,going into shutdown sleep (battery low)

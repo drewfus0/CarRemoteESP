@@ -1600,6 +1600,7 @@ static uint32_t fakeSleep(uint32_t seconds) {
     statusled::finish(LED_FLASH_MS);
   }
   led(Led::Off);
+  statusled::holdPhasePins();  // phase code 0 through the sleep (gpio_deep_sleep_hold_en above)
   esp_deep_sleep_start();
 }
 

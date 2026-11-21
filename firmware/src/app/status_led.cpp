@@ -1,6 +1,7 @@
 #include "status_led.h"
 
 #include <Board.h>
+#include <driver/gpio.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
@@ -74,8 +75,17 @@ void tick(void*) {
   xSemaphoreGive(lock);
 }
 
+// Phase code on the PPK2 marker pins. Nothing else is on these pins, so driving them costs nothing.
+void writePhase(Led state) {
+  for (int i = 0; i < 4; i++) digitalWrite(PIN_PHASE[i], ((uint8_t)state >> i) & 1);
+}
+
 void ensureInit() {
   if (lock) return;
+  for (int pin : PIN_PHASE) {
+    gpio_hold_dis((gpio_num_t)pin);  // held low through the last deep sleep
+    pinMode(pin, OUTPUT);
+  }
   lock = xSemaphoreCreateMutex();
   esp_timer_create_args_t args = {};
   args.callback = tick;
@@ -92,6 +102,7 @@ void set(Led state) {
   xSemaphoreTake(lock, portMAX_DELAY);
   esp_timer_stop(timer);  // no-op if not running
   current = state;
+  writePhase(state);
   step = 0;
   const Look& l = LOOKS[(int)state];
   if (l.pattern[0]) {
@@ -106,6 +117,11 @@ void set(Led state) {
 }
 
 Led get() { return current; }
+
+void holdPhasePins() {
+  ensureInit();
+  for (int pin : PIN_PHASE) gpio_hold_en((gpio_num_t)pin);
+}
 
 void finish(uint32_t maxMs) {
   uint32_t t0 = millis();

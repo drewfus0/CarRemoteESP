@@ -18,6 +18,7 @@
 //
 // Result patterns play once and then hold their colour; Ota repeats until the state changes.
 // Blink counts differ between ok and fail so they can be told apart without the colour.
+// Each state's number is also written to PIN_PHASE (4 bits) for the PPK2 logic port.
 enum class Led : uint8_t { Off, Boot, Wifi, Lte, Gnss, Send, Ota, Live, Ok, OkCell, Queued, Fail, LowBatt };
 
 namespace statusled {
@@ -25,4 +26,6 @@ void set(Led state);
 Led get();
 // Blocks until the current pattern has played through once (or `maxMs`), e.g. before sleep.
 void finish(uint32_t maxMs);
+// Before deep sleep, after set(Led::Off): keep the PPK2 phase pins at 0 instead of floating.
+void holdPhasePins();
 }  // namespace statusled

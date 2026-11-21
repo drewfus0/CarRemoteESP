@@ -26,5 +26,9 @@ constexpr uint8_t GAUGE_ADDR = 0x36;
 constexpr int PIN_MOTION_INT = 7;  // LIS2DH12 INT1, configured active-low
 constexpr int PIN_IGN_SENSE = 8;   // PC817 collector to GPIO, emitter to GND: LOW = ignition on
 
+// Phase markers for the PPK2 logic port (0.19): the status LED phase as a 4-bit code, bit 0 first,
+// so each current sample can be tied to what the firmware was doing (docs/ppk2_logic_pinout.csv).
+constexpr int PIN_PHASE[4] = {14, 39, 41, 42};
+
 // TF card (SDMMC 1-bit), unused: CLK 5, CMD 4, D0 6, CD 46.
 // Camera pins (unused in this project): 7-16, 39, 41, 42, 46 (V2).

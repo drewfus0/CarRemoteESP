@@ -16,10 +16,19 @@ import os
 import statistics
 import sys
 import time
+from collections import Counter
 
 from ppk2_api.ppk2_api import PPK2_MP
 
 BIN_S = 0.1          # CSV resolution
+# Logic port (fw 0.19+, docs/ppk2_logic_pinout.csv): D0-D3 = status LED phase code, D4 = motion
+# INT (active low), D5 = modem RI (pulses low). docs/ppk2_phase_codes.csv has the codes.
+PHASES = ["Off", "Boot", "Wifi", "Lte", "Gnss", "Send", "Ota", "Live", "Ok", "OkCell", "Queued",
+          "Fail", "LowBatt"]
+
+
+def phase_name(code):
+    return PHASES[code] if code < len(PHASES) else f"code{code}"
 LIVE_S = 10          # live line every 10 s
 FLUSH_S = 10         # CSV written to disk every 10 s
 
@@ -39,7 +48,40 @@ def find_port(port):
     return sorted(ports)[0]
 
 
-def summarise(bins, wake_ma):
+def summarise_logic(bins, logic):
+    """Time, charge and peak per phase code, plus motion/RI activity. logic[i] matches bins[i]:
+    (phase, int_low, ri_low)."""
+    if not logic or not any(p for p, _, _ in logic):
+        print("logic port: no phase codes seen (pins not wired, or firmware before 0.19)")
+        return
+    per = {}
+    entries = {}
+    prev = None
+    for (t, m, mx), (p, _, _) in zip(bins, logic):
+        s = per.setdefault(p, [0.0, 0.0, 0.0])
+        s[0] += BIN_S
+        s[1] += m * BIN_S / 3600
+        s[2] = max(s[2], mx)
+        if p != prev:
+            entries[p] = entries.get(p, 0) + 1
+            prev = p
+    total = sum(s[1] for s in per.values())
+    print(f"\nper phase (D0-D3)        time       mAh   share   peak mA   times")
+    for p in sorted(per, key=lambda k: -per[k][1]):
+        sec, mah, mx = per[p]
+        share = mah / total * 100 if total else 0
+        print(f"  {phase_name(p):<10} {sec:12.1f} s {mah:9.3f}  {share:5.1f} %  {mx:8.0f}  {entries[p]:6d}")
+    # Edges: bins where the line went low after a bin where it wasn't.
+    for name, idx in (("motion INT (D4)", 1), ("modem RI (D5)", 2)):
+        vals = [l[idx] for l in logic]
+        if all(vals):
+            print(f"{name}: low the whole run (not wired?)")
+            continue
+        edges = sum(1 for a, b in zip(vals, vals[1:]) if b and not a)
+        print(f"{name}: {edges} low pulses")
+
+
+def summarise(bins, wake_ma, logic=None):
     """bins: list of (t_s, mean_mA, max_mA)."""
     if not bins:
         print("no data")
@@ -86,6 +128,7 @@ def summarise(bins, wake_ma):
     if wakes:
         per = statistics.fmean(w[2] for w in wakes)
         print(f"  mean charge per wake {per:.3f} mAh")
+    summarise_logic(bins, logic)
 
 
 def main():
@@ -145,7 +188,7 @@ def main():
     what = "ampere meter (in series with the battery)" if args.ampere else f"source {args.mv} mV"
     print(f"PPK2 {what}, logging to {path}  (Ctrl-C to stop)")
 
-    bins, acc, acc_max, n_total = [], [], 0.0, 0
+    bins, acc, acc_bits, logic, n_total = [], [], [], [], 0
     t0 = time.monotonic()
     bin_end = BIN_S
     live_next = live_s
@@ -155,14 +198,15 @@ def main():
     try:
         with open(path, "w", newline="") as fh:
             w = csv.writer(fh)
-            w.writerow(["t_s", "wall", "mean_mA", "max_mA"])
+            w.writerow(["t_s", "wall", "mean_mA", "max_mA", "phase", "phase_name", "int_low", "ri_low"])
             while True:
                 data = ppk.get_data()
                 if data != b"":
-                    samples, _ = ppk.get_samples(data)
+                    samples, bits = ppk.get_samples(data)
                     if samples:
                         n_total += len(samples)
                         acc.extend(samples)
+                        acc_bits.extend(bits)
                 now = time.monotonic() - t0
                 # Samples arrive in chunks that often span several bins. Spread the samples (in
                 # time order) evenly over every bin that has closed, so no bin is left empty and
@@ -172,17 +216,26 @@ def main():
                     per = len(acc) / k
                     wall = dt.datetime.now()
                     for i in range(k):
-                        part = acc[int(i * per):int((i + 1) * per)] or acc[-1:]
+                        lo, hi = int(i * per), int((i + 1) * per)
+                        part = acc[lo:hi] or acc[-1:]
+                        pbits = acc_bits[lo:hi] or acc_bits[-1:] or [0]
                         mean = statistics.fmean(part) / 1000
                         mx = max(part) / 1000
+                        # Phase: the code held longest in this bin. INT/RI: 1 if low at any point.
+                        phase = Counter(b & 0x0F for b in pbits).most_common(1)[0][0]
+                        int_low = int(not all(b & 0x10 for b in pbits))
+                        ri_low = int(not all(b & 0x20 for b in pbits))
                         bins.append((bin_end, mean, mx))
+                        logic.append((phase, int_low, ri_low))
                         live.append(mean)
                         mah += mean * BIN_S / 3600
                         bwall = wall - dt.timedelta(seconds=(k - 1 - i) * BIN_S)
                         w.writerow([f"{bin_end:.1f}", bwall.strftime("%H:%M:%S.%f")[:-5],
-                                    f"{mean:.3f}", f"{mx:.1f}"])
+                                    f"{mean:.3f}", f"{mx:.1f}", phase, phase_name(phase),
+                                    int_low, ri_low])
                         bin_end += BIN_S
                     acc = []
+                    acc_bits = []
                 if now >= flush_next:
                     # Write to disk often, so a power cut (car, Pi on a power bank) loses seconds.
                     fh.flush()
@@ -205,7 +258,7 @@ def main():
         ppk.stop_measuring()
         if not args.keep_power:
             ppk.toggle_DUT_power("OFF")
-        summarise(bins, args.wake_ma)
+        summarise(bins, args.wake_ma, logic)
         print(f"csv: {path}")
         if not args.keep_power:
             print("board power OFF (use --keep-power to leave it on)")

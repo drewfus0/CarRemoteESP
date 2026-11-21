@@ -74,6 +74,10 @@ Close nRF Connect's Power Profiler first (it holds the port). The PPK2 cuts the 
 ```
 tools/.venv/Scripts/python tools/ppk_log.py --ampere --label overnight
 ```
+**Phase markers (firmware `phase2.5-0.19`):** the status LED phase is also written as a 4-bit code to GPIO 14/39/41/42 (held at 0 in deep sleep). Wire them to the PPK2 logic port D0-D3, motion INT (GPIO7) to D4, modem RI (GPIO40) to D5, logic GND to GND and logic VCC to 3V3: [ppk2_logic_pinout.csv](ppk2_logic_pinout.csv), codes in [ppk2_phase_codes.csv](ppk2_phase_codes.csv). The CSV then has `phase`, `phase_name`, `int_low` and `ri_low` per 100 ms bin, and the summary gives time, mAh and peak current per phase plus motion/RI pulse counts.
+
+**On the road (Raspberry Pi `rpi-PPK2`, user `tester`):** the same script in `~/ppk` runs as a systemd user service, `ppk-trip`, started at boot (`--ampere --label trip`, new CSV in `~/ppk/ppk_runs/` per start, restarts within 10 s if the PPK2 drops out). The CSV is fsynced every 10 s, so a power cut loses at most ~10 s. Power the Pi from a power bank (not the car's socket, which goes off with the ignition and would take the board with it) and use the phone hotspot so the Pi's clock is set. The Pi 3B+ keeps up at ~55 kS/s with logic decoding. Copy logs back with `scp "tester@rpi-PPK2.local:ppk/ppk_runs/*trip*.csv" tools\ppk_runs\`. Peaks above 1 A (LTE transmit) exceed the PPK2's range, so peaks are clipped on cellular; the averages still hold.
+
 (Fixed 2026-11-21: samples arrive in chunks spanning several 100 ms bins, and earlier versions put each chunk in one bin and skipped the rest, so the mAh totals and per-wake charge read ~40 % low; averages were right. Earlier PHASE2 wake charges, e.g. 0.053 mAh per Wi-Fi check-in, are low by about that much: it's ~0.08 mAh.)
 
 ## Sleep current hunt: 2026-11-16/17 (PPK2, 3.8 V, `phase2.5-0.14`, 2-min interval)
