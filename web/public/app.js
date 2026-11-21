@@ -508,9 +508,12 @@ let otaStatus = null;
 function renderOta() {
   const m = otaManifest;
   const running = status?.fw;
-  $("otaInfo").textContent = m
-    ? `Published: ${m.version} (${Math.round(m.size / 1024)} KB${m.notes ? `, ${m.notes}` : ""}). Running: ${running || "?"}${status?.fwSlot ? ` in ${status.fwSlot}` : ""}.`
-    : `Nothing published. Running: ${running || "?"}. Publish with firmware/tools/ota_publish.py.`;
+  const runLine = document.createElement("strong");
+  runLine.textContent = `Running: ${running || "?"}${status?.fwSlot ? ` (${status.fwSlot})` : ""}`
+    + (m && running ? (m.version === running ? ", up to date" : ", update available") : "");
+  $("otaInfo").replaceChildren(runLine, document.createElement("br"), m
+    ? `Published: ${m.version} (${Math.round(m.size / 1024)} KB${m.notes ? `, ${m.notes}` : ""})`
+    : "Nothing published. Publish with firmware/tools/ota_publish.py.");
   $("otaBtn").disabled = !m || m.version === running;
   $("otaBtn").textContent = m && m.version !== running ? `Update to ${m.version}` : "Update firmware";
   const st = otaStatus?.state || status?.otaState;
