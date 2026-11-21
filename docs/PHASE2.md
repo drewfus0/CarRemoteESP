@@ -183,7 +183,7 @@ NACCON "2600 mAh" 18650 in an external holder, PPK2 in series (jumper wires), DI
 **The board meets the budget on a real cell. The cell doesn't:**
 - **Brownouts:** `crashed` alerts with reset reason 9 (`ESP_RST_BROWNOUT`) at 04:55, 08:06 and 10:36, each during an ordinary Wi-Fi check-in (peaks 400-515 mA) with the cell resting at ~3.77 V, followed by a cold boot (~0.5-1.2 mAh). Three more at 11:32-33. The jumper leads and the PPK2 shunt add some series resistance, so this run alone doesn't separate cell from wiring, but the trip's modem restarts on the bare cell point the same way.
 - **Shallow charge:** 4.25 V on the charger, but 3.86 V resting after only a few mAh, and ~3.79 V for most of the night. A full healthy cell rests near 4.15 V. With high internal resistance the charger reaches 4.2 V early and stops, so the cell only ever gets to ~40-50 %. That explains the "empty in under a day" from before.
-- **Capacity isn't tiny:** 05:00-11:30 drew ~55 mAh for only 3790 → 3771 mV, so it's not a ~200 mAh fake; its usable capacity just never gets charged in.
+- **Capacity (corrected):** the earlier parked run went from 4047 mV to ~3370 mV in ~30.5 h at ~8 mA, i.e. **~250 mAh** usable, about 10 % of the label. Whatever this cell once tested at, it doesn't hold that now (a healthy 2000 mAh cell would take ~8 days over that range). Confirm with a charger capacity test or a PPK2 run to shutdown.
 - **Fuel gauge % is meaningless on this cell:** it jumped 30 ↔ 69 % between readings minutes apart. Use the voltage.
 
 **Next:** a genuine low-resistance cell (Molicel P28A first choice for the modem's transmit bursts; Samsung 35E / LG MJ1 fine on Wi-Fi), the same PPK2 run on it (no brownouts → it was the cell; brownouts → shorter, thicker leads), then the 7-day run without the PPK2. Optional: lower Wi-Fi TX power to cut the ~400 mA peaks.
@@ -196,3 +196,21 @@ Built and installed by OTA 2026-11-21 (confirmed on Wi-Fi).
 - **Accelerometer duration filter:** INT1 only fires for motion over the threshold for more than one sample (`MOTION_DURATION_SAMPLES` = 1, 100 ms at 10 Hz), so a single knock doesn't wake the board at all. Applies to motion while driving too: if drives stop extending tracking, set it to 0.
 
 **To check on the next drive:** `gnssRestarts` / `modemReboots` in status and `[gnss]` / `[modem]` lines in the log, especially after unplugging USB; no stale rows in the trip table; no false `moved` alerts parked; `battRestMv` vs `battMv` over a cellular check-in.
+
+## Trip with the Pi logger: 2026-11-21 evening (PPK2 ampere mode, `phase2.5-0.19`, NACCON cell)
+Logged by the Pi (`ppk-trip` service) 18:34-20:28, lined up with the history track and device log. 113 min, 74.4 mAh, 39.6 mA average, peak 764 mA (under the PPK2's 1 A, so cellular peaks weren't clipped). CSVs in `tools/ppk_runs/20261121-1*-trip.csv`.
+
+**Logic port caveat:** only codes 0, 2, 4 and 8 ever appeared, so **D0 (GPIO14) read 0 throughout** (wire not making contact). Lte (3) logged as Wifi (2), Send (5) as Gnss (4), OkCell (9) as Ok (8), Boot (1) as Off. The numbers below account for that.
+
+| Period | What | Charge |
+|---|---|---|
+| 18:38-19:12 | Parked at home, Wi-Fi check-ins every 5 min (recent window) | 3-5 s, **0.06-0.11 mAh** each; floor 7.8 mA |
+| 19:12-19:37 | Drive 1: ~7 min driving (up to 74 km/h), then 10 min tracking tail after stopping | 1522 s, **27.8 mAh**, ~66 mA |
+| 19:37-20:03 | Parked away, cellular check-ins every 5 min | clean **0.33-0.67 mAh** (18-31 s); 1.3-1.8 mAh when a brownout restarted it |
+| 20:03-20:28+ | Drive 2 home, still in moving mode when the log ended | 1495 s so far, **30.9 mAh**, 70-80 mA |
+
+- **Moving mode: 65-80 mA** (modem connected, GPS on, ESP32 awake). A short drive costs ~30 mAh, of which ~11-13 mAh is the 10-min tail after the car stops. Ending it sooner when GPS shows the car stationary would save ~8 mAh a trip.
+- **Cellular parked check-in: 0.33-0.67 mAh**, below the ~1.1 mAh estimated from the corrected bench numbers. The 0.67 ones include a ~10 s scan for known Wi-Fi (`[wifi] no known network 9.8 s`); the "failed recently" skip avoids it, but a brownout restart loses that state.
+- **Brownouts: 26 on 2026-11-21, none before** (the only other `crashed` alerts, 2 on 11-11, were panics), all since the PPK2 has been in series. The cell was resting ~3.95 V. They hit at modem power-on, on Wi-Fi peaks, and at the start of a drive (4 in a row at 19:12-19:16; 4 more at 18:36 during the cellular OTA). So it's series resistance in the rig (PPK2 shunt and range switching, jumper leads, holder) on top of a weak cell. Each costs a restart plus a repeated Wi-Fi scan, ~0.5-1 mAh.
+
+**Next:** fix the D0 wire; add a 470-1000 µF low-ESR capacitor across the board's BAT input (board side of the PPK2, so it's still measured) and use shorter, thicker leads; another short drive to see whether the brownouts stop and to get Lte/Send/OkCell properly labelled. Firmware ideas from this: end moving mode sooner once GPS shows the car stationary; keep the "Wi-Fi failed recently" skip across a brownout restart.
