@@ -21,15 +21,22 @@ from ppk2_api.ppk2_api import PPK2_MP
 
 BIN_S = 0.1          # CSV resolution
 LIVE_S = 10          # live line every 10 s
+FLUSH_S = 10         # CSV written to disk every 10 s
 
 
 def find_port(port):
     if port:
         return port
+    # Linux: the PPK2 shows up as two ttyACM ports and only interface 01 streams data.
+    by_id = "/dev/serial/by-id"
+    if os.path.isdir(by_id):
+        for name in sorted(os.listdir(by_id)):
+            if "PPK2" in name and name.endswith("-if01"):
+                return os.path.realpath(os.path.join(by_id, name))
     ports = PPK2_MP.list_devices()
     if not ports:
         sys.exit("No PPK2 found (looking for 'nRF Connect USB CDC ACM').")
-    return ports[0]
+    return sorted(ports)[0]
 
 
 def summarise(bins, wake_ma):
@@ -142,6 +149,7 @@ def main():
     t0 = time.monotonic()
     bin_end = BIN_S
     live_next = live_s
+    flush_next = FLUSH_S
     live = []
     mah = 0.0
     try:
@@ -175,8 +183,12 @@ def main():
                                     f"{mean:.3f}", f"{mx:.1f}"])
                         bin_end += BIN_S
                     acc = []
-                if now >= live_next:
+                if now >= flush_next:
+                    # Write to disk often, so a power cut (car, Pi on a power bank) loses seconds.
                     fh.flush()
+                    os.fsync(fh.fileno())
+                    flush_next += FLUSH_S
+                if now >= live_next:
                     if live:
                         rate = n_total / now / 1000
                         print(f"{dt.datetime.now():%H:%M:%S}  {live_s:.0f}s avg {statistics.fmean(live):7.2f} mA  "
