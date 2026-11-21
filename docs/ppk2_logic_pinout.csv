@@ -1,11 +1,11 @@
-ppk2_pin,board_pin,signal,direction,notes
-D0,GPIO14,phase bit 0,ESP32 out,LSB of the 4-bit phase code (statusled phase); debug mode only
-D1,GPIO39,phase bit 1,ESP32 out,camera pin (unused); JTAG MTCK by default but free as GPIO
-D2,GPIO41,phase bit 2,ESP32 out,camera pin (unused); JTAG MTDI by default but free as GPIO
-D3,GPIO42,phase bit 3,ESP32 out,MSB of the phase code; camera pin (unused); JTAG MTMS by default
-D4,GPIO7,motion INT1,LIS2DH12 out,active low; already wired to the accelerometer
-D5,GPIO40,modem RI,SIM7670G out,pulses low on a URC (incoming data/network event)
-D6,,spare,,not connected
-D7,,spare,,not connected
-GND,GND,ground,,shared with the PPK2 GND already on the board
-VCC,3V3,logic reference,,sets the PPK2 input threshold; its small draw is counted as board current
+ppk2_pin,board_pin,header_pin,signal,direction,notes
+D0,GPIO14,right 33,phase bit 0,ESP32 out,LSB of the 4-bit phase code (status LED phase)
+D1,GPIO39,left 12,phase bit 1,ESP32 out,camera/JTAG MTCK pin; free as GPIO
+D2,GPIO41,left 8,phase bit 2,ESP32 out,camera/JTAG MTDI pin; free as GPIO
+D3,GPIO42,left 18,phase bit 3,ESP32 out,MSB of the phase code; camera/JTAG MTMS pin
+D4,GPIO7,right 19,motion INT1,LIS2DH12 out,active low; already wired to the accelerometer
+D5,GPIO40,left 10,modem RI,SIM7670G out,pulses low on a URC (incoming data/network event)
+D6,,,spare,,not connected
+D7,,,spare,,not connected
+GND,GND,right 5,ground,,any board GND
+VCC,3V3,right 1,logic reference,,sets the PPK2 input threshold; its small draw is counted as board current
