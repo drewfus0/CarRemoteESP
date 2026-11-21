@@ -1,4 +1,5 @@
-"""Log the board's current draw with a Nordic PPK2 in source-meter mode.
+"""Log the board's current draw with a Nordic PPK2 in source-meter mode (or, with --ampere, in
+ampere-meter mode in series with a real battery).
 
 The PPK2 replaces the 18650: VOUT -> battery holder +, GND -> battery holder -. USB unplugged.
 
@@ -84,6 +85,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port")
     ap.add_argument("--mv", type=int, default=3800, help="source voltage (battery stand-in)")
+    ap.add_argument("--ampere", action="store_true",
+                    help="ampere-meter mode: in series with a real battery (VIN = cell +, VOUT = board +)")
+    ap.add_argument("--live-s", type=float, default=0,
+                    help="seconds between live lines (default 10, or 300 in ampere mode)")
     ap.add_argument("--minutes", type=float, default=0, help="0 = until Ctrl-C")
     ap.add_argument("--label", default="run")
     ap.add_argument("--wake-ma", type=float, default=0,
@@ -119,20 +124,26 @@ def main():
             print(f"PPK2 still streaming, retrying ({attempt + 1})")
     else:
         sys.exit("PPK2 wouldn't stop streaming; unplug and replug its USB cable.")
-    ppk.use_source_meter()
+    if args.ampere:
+        ppk.use_ampere_meter()
+    else:
+        ppk.use_source_meter()
     ppk.set_source_voltage(args.mv)
     if args.cycle:
         ppk.toggle_DUT_power("OFF")
         time.sleep(3)
     ppk.toggle_DUT_power("ON")
     ppk.start_measuring()
-    print(f"PPK2 source {args.mv} mV, logging to {path}  (Ctrl-C to stop)")
+    live_s = args.live_s or (300 if args.ampere else LIVE_S)
+    what = "ampere meter (in series with the battery)" if args.ampere else f"source {args.mv} mV"
+    print(f"PPK2 {what}, logging to {path}  (Ctrl-C to stop)")
 
     bins, acc, acc_max, n_total = [], [], 0.0, 0
     t0 = time.monotonic()
     bin_end = BIN_S
-    live_next = LIVE_S
+    live_next = live_s
     live = []
+    mah = 0.0
     try:
         with open(path, "w", newline="") as fh:
             w = csv.writer(fh)
@@ -145,25 +156,34 @@ def main():
                         n_total += len(samples)
                         acc.extend(samples)
                 now = time.monotonic() - t0
-                # Samples arrive in chunks; assign each chunk to the bin it closes.
-                while now >= bin_end:
-                    if acc:
-                        mean = statistics.fmean(acc) / 1000
-                        mx = max(acc) / 1000
+                # Samples arrive in chunks that often span several bins. Spread the samples (in
+                # time order) evenly over every bin that has closed, so no bin is left empty and
+                # the charge total covers the whole run.
+                if now >= bin_end and acc:
+                    k = int((now - bin_end) / BIN_S) + 1
+                    per = len(acc) / k
+                    wall = dt.datetime.now()
+                    for i in range(k):
+                        part = acc[int(i * per):int((i + 1) * per)] or acc[-1:]
+                        mean = statistics.fmean(part) / 1000
+                        mx = max(part) / 1000
                         bins.append((bin_end, mean, mx))
                         live.append(mean)
-                        w.writerow([f"{bin_end:.1f}", dt.datetime.now().strftime("%H:%M:%S.%f")[:-5],
+                        mah += mean * BIN_S / 3600
+                        bwall = wall - dt.timedelta(seconds=(k - 1 - i) * BIN_S)
+                        w.writerow([f"{bin_end:.1f}", bwall.strftime("%H:%M:%S.%f")[:-5],
                                     f"{mean:.3f}", f"{mx:.1f}"])
+                        bin_end += BIN_S
                     acc = []
-                    bin_end += BIN_S
                 if now >= live_next:
                     fh.flush()
                     if live:
                         rate = n_total / now / 1000
-                        print(f"{dt.datetime.now():%H:%M:%S}  10s avg {statistics.fmean(live):7.2f} mA  "
-                              f"min {min(live):7.2f}  max {max(live):7.1f}  ({rate:.0f} kS/s)", flush=True)
+                        print(f"{dt.datetime.now():%H:%M:%S}  {live_s:.0f}s avg {statistics.fmean(live):7.2f} mA  "
+                              f"min {min(live):7.2f}  max {max(live):7.1f}  total {mah:8.2f} mAh  "
+                              f"({rate:.0f} kS/s)", flush=True)
                     live = []
-                    live_next += LIVE_S
+                    live_next += live_s
                 if args.minutes and now >= args.minutes * 60:
                     break
                 time.sleep(0.01)

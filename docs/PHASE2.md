@@ -70,6 +70,12 @@ tools/.venv/Scripts/python tools/ppk_log.py --label baseline --minutes 10 --cycl
 ```
 Close nRF Connect's Power Profiler first (it holds the port). The PPK2 cuts the board's power when the script exits.
 
+**On a real cell (ampere-meter mode):** `--ampere` puts the PPK2 in series with the battery: cell + → PPK2 VIN, PPK2 VOUT → board BAT +, cell − → board BAT −, PPK2 GND → board GND, board USB unplugged. Live lines every 5 min with the running mAh total.
+```
+tools/.venv/Scripts/python tools/ppk_log.py --ampere --label overnight
+```
+(Fixed 2026-11-21: samples arrive in chunks spanning several 100 ms bins, and earlier versions put each chunk in one bin and skipped the rest, so the mAh totals and per-wake charge read ~40 % low; averages were right. Earlier PHASE2 wake charges, e.g. 0.053 mAh per Wi-Fi check-in, are low by about that much: it's ~0.08 mAh.)
+
 ## Sleep current hunt: 2026-11-16/17 (PPK2, 3.8 V, `phase2.5-0.14`, 2-min interval)
 
 DIP switches on the back: 1 CAM, 2 HUB, 3 4G, 4 USB. All four were ON as delivered.
@@ -158,10 +164,28 @@ Two-day trip, about 250 km each way, loose in the car. 716 history points.
 - **History points** add `battPct` (fuel gauge), `awakeS` (seconds awake this run), `kmh` (fresh fixes) and `stale: true` when the position is the last fix but older than 3 min.
 - **Page:** selecting a trip shows a table of every history row in it (time, mode, position, step/total km, speed, battery mV and %, cabin °C, awake s, note), with stale rows shown but not drawn on the map. Tap a row to show it on the map; "Download CSV" saves the table.
 
-**To do:** confirm real cell capacity from `battPct` over a parked day (or replace with a known cell, e.g. Molicel P28A / Samsung 35E / LG MJ1).
+**To do:** confirm real cell capacity from `battPct` over a parked day (or replace with a known cell, e.g. Molicel P28A / Samsung 35E / LG MJ1). *Done 2026-11-21, see the overnight run below.*
+
+## Overnight run on the real cell: 2026-11-21 (PPK2 ampere mode, `phase2.5-0.17`)
+NACCON "2600 mAh" 18650 in an external holder, PPK2 in series (jumper wires), DIPs 1-3 off, BME280 + LIS2DH12 fitted, parked at home on Wi-Fi, 10-min interval. Log `tools/ppk_runs/20261121-030507-overnight-naccon.csv`.
+
+| | |
+|---|---|
+| Run | 8.4 h (03:05-11:30), **70.2 mAh** |
+| Average | **8.34 mA ≈ 200 mAh/day** (hourly 8.1-8.5 mA) → ~15 days on a sound 3000 mAh cell |
+| Sleep floor | 7.63 mA all night |
+| Wi-Fi check-ins | 49, 3-5 s, ~0.08 mAh each, peaks ~400 mA |
+
+**The board meets the budget on a real cell. The cell doesn't:**
+- **Brownouts:** `crashed` alerts with reset reason 9 (`ESP_RST_BROWNOUT`) at 04:55, 08:06 and 10:36, each during an ordinary Wi-Fi check-in (peaks 400-515 mA) with the cell resting at ~3.77 V, followed by a cold boot (~0.5-1.2 mAh). Three more at 11:32-33. The jumper leads and the PPK2 shunt add some series resistance, so this run alone doesn't separate cell from wiring, but the trip's modem restarts on the bare cell point the same way.
+- **Shallow charge:** 4.25 V on the charger, but 3.86 V resting after only a few mAh, and ~3.79 V for most of the night. A full healthy cell rests near 4.15 V. With high internal resistance the charger reaches 4.2 V early and stops, so the cell only ever gets to ~40-50 %. That explains the "empty in under a day" from before.
+- **Capacity isn't tiny:** 05:00-11:30 drew ~55 mAh for only 3790 → 3771 mV, so it's not a ~200 mAh fake; its usable capacity just never gets charged in.
+- **Fuel gauge % is meaningless on this cell:** it jumped 30 ↔ 69 % between readings minutes apart. Use the voltage.
+
+**Next:** a genuine low-resistance cell (Molicel P28A first choice for the modem's transmit bursts; Samsung 35E / LG MJ1 fine on Wi-Fi), the same PPK2 run on it (no brownouts → it was the cell; brownouts → shorter, thicker leads), then the 7-day run without the PPK2. Optional: lower Wi-Fi TX power to cut the ~400 mA peaks.
 
 ## Firmware `phase2.5-0.17` (2026-11-20): gaps in the 0.16 fixes
-Not built or flashed yet.
+Built and installed by OTA 2026-11-21 (confirmed on Wi-Fi).
 - **GPS kept on while driving:** 0.16's watchdog only acted while the firmware believed GPS was on. If switching it on failed once (modem slow at wake, or the watchdog's own restart), GPS stayed off for the rest of the awake run. In awake modes GPS is now retried every 30 s (`GNSS_RETRY_S`) whenever it's off.
 - **Modem restart detection:** the modem's boot banner (`RDY` / `*ATREADY`) is now noticed when we didn't power it up (30 s grace after our own power-on). The device logs `[modem] restarted by itself (battery N mV)`, restores echo-off, drops the data link and TLS service, and turns GPS straight back on. `modemReboots` in status. This should confirm or rule out the "modem reset on battery" theory for the lost drive home.
 - **Battery for mode decisions:** with the modem powered and its radio on, a weak cell sags under transmit current. A lower reading now only counts for low_batt/shutdown after it has stayed lower for 3 min (`BATT_SAG_CONFIRM_S`), using the highest reading in that window; with the modem off it's taken as read. Status and history add `battRestMv` (history only when it differs from `battMv`); the trip CSV has a `batt_rest_mv` column.
