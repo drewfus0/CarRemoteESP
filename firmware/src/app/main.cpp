@@ -20,6 +20,7 @@
 #include "log.h"
 #include "ota.h"
 #include "sensors.h"
+#include "status_led.h"
 #include "stream.h"
 #include "wifi_link.h"
 
@@ -193,9 +194,7 @@ static bool alertQueued(const char* type) {
   return false;
 }
 
-// This board's LED takes red and green the other way round from neopixelWrite's order (drive test
-// 2026-11-13: successful reports showed red, failures green), so swap them here.
-static void led(uint8_t r, uint8_t g, uint8_t b) { neopixelWrite(PIN_RGB_LED, g, r, b); }
+static void led(Led state) { statusled::set(state); }
 
 static bool ignitionOn() { return digitalRead(PIN_IGN_SENSE) == LOW; }
 // Ignition as the mode logic sees it, after the page's override.
@@ -696,8 +695,8 @@ static void modemPowerOff() {
 
 static bool ensureNetwork(uint32_t timeoutMs) {
   if (networkUp && modem.isAttached()) return true;
+  led(Led::Lte);  // covers the modem power-up too
   if (!modemUp()) return false;
-  led(0, 0, 40);
   networkUp = modem.isAttached() || modem.attach(timeoutMs);  // attach() also turns the radio on
   if (networkUp) {
     rtc.modemRadioOff = false;
@@ -726,6 +725,7 @@ static void useCell() {
 // Parked check-in link (A7): known Wi-Fi if in range, with the modem radio off; else cellular.
 static bool ensureParkedLink() {
   if (onWifi && wifilink::up()) return true;
+  if (wifilink::configured()) led(Led::Wifi);
   if (wifilink::configured() && wifilink::connect(8000)) {
     onWifi = true;
     fb.setTransport(wifiHttps);
@@ -866,6 +866,7 @@ static void readGnss() {
 
 static bool waitForFix(uint32_t timeoutS) {
   setGnss(true);
+  led(Led::Gnss);
   if (!gnssOn) {
     LOG("[gnss] no fix: modem not available\n");
     return false;
@@ -1263,7 +1264,7 @@ static void addHistory(JsonDocument& doc, const HistPoint& p) {
 // settings when they're waiting. With pollCmd the command is read and run first, so the report
 // already shows its effect.
 static bool report(bool pollCmd) {
-  led(0, 0, 40);
+  led(Led::Send);
   if (!cfgRev && !cfgChecked) restoreSettings();  // no settings saved (flash erased): look in /config
   if (pollCmd && pollCommand() && !isAwakeMode(mode)) updateHeat(false);  // e.g. fakeboard
   readGnss();
@@ -1449,7 +1450,7 @@ static bool report(bool pollCmd) {
       ok ? "ok" : "FAILED", onWifi ? "wifi" : "cell", rtc.lastFixEpoch > 0, net.csq,
       heatName((Heat)rtc.heat), withAck ? " +ack" : "", withCfg ? " +config" : "",
       dataBytesEstimate() / 1024, wifiBytes() / 1024, body.length());
-  led(ok ? 0 : 40, ok ? 20 : 0, 0);
+  led(ok ? (onWifi ? Led::Ok : Led::OkCell) : now ? Led::Queued : Led::Fail);
   runDeferred(ok);  // may reboot
   return ok;
 }
@@ -1481,7 +1482,7 @@ static uint32_t fakeSleep(uint32_t seconds) {
   tls.close();
   stream.setLink(wifiStreamLink);
   if (sensors.hasMotion()) sensors.armMotion(MOTION_THRESHOLD_MG, MOTION_DURATION_SAMPLES);
-  led(8, 0, 8);  // dim purple: live
+  led(Led::Live);
   const String cmdPath = CAR_PATH + "/cmd";
   uint32_t t0 = millis(), checkMs = t0, logMs = 0;
   size_t loggedBytes = 0;
@@ -1496,7 +1497,8 @@ static uint32_t fakeSleep(uint32_t seconds) {
         updateHeat(false);
         bool full = decideMode() != mode || rtc.fixRequested || ota::wanted();
         report(false);  // ack, settings and status together; runs slow work (may reboot)
-        led(8, 0, 8);
+        statusled::finish(LED_FLASH_MS);  // let the result show before going back to purple
+        led(Led::Live);
         if (full) why = FW_COMMAND;
         checkMs = millis() - 10000;  // re-check the live conditions now (e.g. after "debug off")
       }
@@ -1592,8 +1594,12 @@ static uint32_t fakeSleep(uint32_t seconds) {
                 timer ? (String(seconds) + "s").c_str() : "until ignition", millis() / 1000);
   Serial.flush();
   // A1: show the result briefly, then dark for the whole sleep.
-  delay(LED_FLASH_MS);
-  led(0, 0, 0);
+  statusled::finish(LED_FLASH_MS);
+  if (shutdown) {
+    led(Led::LowBatt);
+    statusled::finish(LED_FLASH_MS);
+  }
+  led(Led::Off);
   esp_deep_sleep_start();
 }
 
@@ -1616,6 +1622,7 @@ static void runOta() {
     LOG("[ota] waiting for Wi-Fi\n");
     return;
   }
+  led(Led::Ota);
   ota::run(fb, 240000);
   writeOtaStatus();
   if (ota::rebootNeeded()) {
@@ -1878,7 +1885,7 @@ void setup() {
     cause = ESP_SLEEP_WAKEUP_TIMER;
     motionWake = false;
   }
-  led(0, 0, 40);
+  led(Led::Boot);
   if (motionWake) {
     uint32_t now = nowEpoch();
     if (now) rtc.trip.movedUntilEpoch = now + MOVED_TRACK_S;

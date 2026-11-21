@@ -9,7 +9,7 @@
 #define SECRETS_CONFIGURED 0
 #endif
 
-#define FW_VERSION "phase2.5-0.17"
+#define FW_VERSION "phase2.5-0.18"
 
 // States
 //   MOVING    ignition on (page "driving" counts as on), or moved without it (until 10 min after
@@ -90,7 +90,7 @@ constexpr uint32_t MODEM_RETRY_MS = 60000;        // after a failed power-on, wa
 constexpr uint32_t MODEM_POWEROFF_MS = 3000;      // after AT+CPOF, before cutting the supply
 constexpr uint32_t STATE_STALE_S = 7 * 86400;     // restored trip state older than this is dropped
 constexpr uint32_t COUNTER_SAVE_S = 3600;         // data counters saved to flash at most hourly
-constexpr uint32_t LED_FLASH_MS = 300;            // result flash before sleep
+constexpr uint32_t LED_FLASH_MS = 800;            // result pattern before sleep (one play-through)
 
 // Rough TLS handshake cost (Google's certificate chain), for the data estimate.
 constexpr uint32_t TLS_HANDSHAKE_BYTES = 5000;
