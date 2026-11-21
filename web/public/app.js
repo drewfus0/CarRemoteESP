@@ -518,6 +518,12 @@ function renderOta() {
     ? `Update: ${st}${otaStatus?.ts ? ` (${ago(otaStatus.ts)})` : ""}` : "";
 }
 
+// Alert keys: "<epoch s>" or "<epoch s>_<n>". Newest first; same-second ones in order of n, last first.
+function newestFirst([a], [b]) {
+  const [as, an = "0"] = a.split("_"), [bs, bn = "0"] = b.split("_");
+  return +bs - +as || +bn - +an;
+}
+
 function renderAlerts(items) {
   const ul = $("alerts");
   ul.replaceChildren();
@@ -528,7 +534,7 @@ function renderAlerts(items) {
     ul.append(li);
     return;
   }
-  for (const [key, a] of items.reverse()) {
+  for (const [key, a] of items) {
     const li = document.createElement("li");
     const RESETS = { 4: "panic", 5: "interrupt watchdog", 6: "task watchdog", 7: "watchdog", 9: "brownout" };
     const detail = a.c == null ? ""
@@ -618,7 +624,10 @@ function startListening() {
   listen(query(ref(db, `${carPath}/alerts`), orderByKey(), startAt(weekAgo)), (snap) => {
     const items = [];
     snap.forEach((c) => { items.push([c.key, c.val()]); });
-    renderAlerts(items);
+    // Keys are epoch seconds, with "_1" etc. added when two alerts share a second. Firebase sorts
+    // those text keys after every number (and past startAt), so sort and filter by the number.
+    const since = +weekAgo;
+    renderAlerts(items.filter(([k]) => parseInt(k, 10) >= since).sort(newestFirst));
   });
 }
 

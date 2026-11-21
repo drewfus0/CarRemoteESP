@@ -530,8 +530,10 @@ function renderHistDay(pts) {
 const RESET_SHORT = { 4: "panic", 5: "interrupt watchdog", 6: "task watchdog", 7: "watchdog", 9: "brownout" };
 function renderAlerts(card, snapVal) {
   const box = card.querySelector(".body");
-  const items = Object.entries(snapVal || {}).sort((a, b) => +b[0] - +a[0]);
-  overviewSet("alerts", items.length ? `${items.length} stored, latest ${ago(+items[0][0] * 1000)}` : "None");
+  // Keys are "<epoch s>", or "<epoch s>_<n>" when two alerts share a second: sort by the number.
+  const secs = (k) => parseInt(k, 10), nth = (k) => +(k.split("_")[1] || 0);
+  const items = Object.entries(snapVal || {}).sort(([a], [b]) => secs(b) - secs(a) || nth(b) - nth(a));
+  overviewSet("alerts", items.length ? `${items.length} stored, latest ${ago(secs(items[0][0]) * 1000)}` : "None");
   if (!items.length) { box.replaceChildren(empty("No alerts stored.")); return; }
   const counts = {};
   items.forEach(([, a]) => { counts[a.type] = (counts[a.type] || 0) + 1; });
@@ -539,7 +541,7 @@ function renderAlerts(card, snapVal) {
   for (const [k, a] of items) {
     const detail = a.c == null ? "" : a.type === "crashed" ? (RESET_SHORT[Math.round(a.c)] || `reset ${a.c}`) : `${a.c} °C`;
     body.append(el("tr", {},
-      el("td", {}, dateTime(+k * 1000)),
+      el("td", {}, dateTime(secs(k) * 1000)),
       el("td", {}, ALERT_TEXT[a.type] || a.type),
       el("td", {}, detail),
       el("td", {}, a.lat != null ? mapLink(a.lat, a.lon, "map") : ""),
