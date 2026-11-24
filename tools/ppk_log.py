@@ -153,7 +153,13 @@ def main():
     out_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ppk_runs")
     os.makedirs(out_dir, exist_ok=True)
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    # The Pi has no RTC: booted without network, it restarts its clock at the last sync, so two
+    # runs can get the same stamp. Never overwrite; add -2, -3, ... instead.
     path = os.path.join(out_dir, f"{stamp}-{args.label}.csv")
+    n = 1
+    while os.path.exists(path):
+        n += 1
+        path = os.path.join(out_dir, f"{stamp}-{args.label}-{n}.csv")
 
     ppk = PPK2_MP(find_port(args.port), buffer_max_size_seconds=5, buffer_chunk_seconds=0.05)
     # A previous run can leave the PPK2 streaming; stop it and drop the leftovers first.
@@ -196,7 +202,7 @@ def main():
     live = []
     mah = 0.0
     try:
-        with open(path, "w", newline="") as fh:
+        with open(path, "x", newline="") as fh:
             w = csv.writer(fh)
             w.writerow(["t_s", "wall", "mean_mA", "max_mA", "phase", "phase_name", "int_low", "ri_low"])
             while True:
