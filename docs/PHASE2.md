@@ -6,6 +6,8 @@ Goal: the device lives on its 18650 while parked, checking in every 10 minutes f
 
 ## What's new in the firmware (`pio run -e app`, version `phase2-0.2`)
 
+> **Since firmware 0.11** the modes below are collapsed into three states: **moving** (ignition on, or moved; was driving/moved), **parked** with a reason (just parked, low battery, board hot, normal; was parked_recent/parked/low_batt) and **shutdown**. The page's mode setting only overrides the ignition (`auto` / `on` / `off`). Intervals and thresholds are unchanged; `firmware/src/app/config.h` has the current values. Since 0.15 the modem is powered from GPIO21 only when needed, so the "modem stays registered in its own sleep" note below applies only with the 4G DIP switch on.
+
 | Mode | When | Behaviour | Commands arrive |
 |---|---|---|---|
 | **driving** | ignition on (GPIO8 low), or forced | awake, GNSS on, report every 60 s, live command stream | within seconds |

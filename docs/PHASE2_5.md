@@ -242,7 +242,7 @@ No `WIFI_NETWORKS` = Wi-Fi disabled, so behaviour is exactly as now. Later the l
   - `/ota/crz/chunks/<n>`: base64 of `chunkSize` bytes (16 KB)
 - **Rules:** device + owner read. Writes only from the Firebase CLI (admin), not from the page.
 
-**Publishing:** a new script `tools/ota_publish.py`:
+**Publishing:** a new script `firmware/tools/ota_publish.py` (run from `firmware/` as `python tools/ota_publish.py "notes"`):
 1. Builds `pio run -e app`.
 2. Reads `.pio/build/app/firmware.bin`, computes SHA-256, and splits it into base64 chunks.
 3. Writes the chunks first, then the manifest (via `firebase database:set`).
@@ -293,7 +293,7 @@ The version comes from `FW_VERSION`. The script refuses to publish a version equ
 ## Order of work
 **Part 1 (done):** A5 + A1, A2, A3 + A4, A6, page/rules, tests.
 
-**Part 2:**
+**Part 2 (done 2026-11-11/12, steps 1–5; results below):**
 1. **A8 remote log first.** It's small, and it makes A7 and A9 debuggable untethered.
 2. **A7 Wi-Fi:**
    - transport interface
@@ -310,11 +310,10 @@ The version comes from `FW_VERSION`. The script refuses to publish a version equ
    - Then: one OTA, a few `log` pulls, a router-off test, and a day of check-ins.
 6. Record the results below and bump `FW_VERSION` at each flash.
 
-**Also outstanding from part 1:**
-- LED dark in sleep.
-- Cabin heat alert firing.
-- `reboot` / `resetdata` / `fakebatt 3300`.
-- Moved-alert suppression on a real drive.
+**Still open (2026-12-04):** everything in Part 1 and Part 2 has passed except
+- A2: moved-alert suppression across a power cut with a real move.
+- A7: `moved_wifi` with the router off for two check-ins.
+- A9: corrupt chunk and power cut mid-download.
 
 ## Later (not in this phase)
 - **B:**
@@ -363,8 +362,6 @@ The version comes from `FW_VERSION`. The script refuses to publish a version equ
 4. **The data counter "since" date was only set when restoring from flash.** It's now set at the first report with a known clock.
 5. **Shutdown could only wake on ignition (not wired yet).** It now also wakes every 6 h to recheck the cell, with no network unless the cell recovered.
 
-**Still to check**
-- LED dark during sleep.
-- Cabin heat alert firing (warm the sensor).
-- `reboot`, `resetdata` and `fakebatt 3300` from the page's Debug panel.
+**Still to check** (LED, heat alert, `reboot`, `resetdata` and `fakebatt 3300` all passed, see the table)
 - Moved-alert suppression across a power cut on a real drive.
+- `moved_wifi` with the router off; OTA corrupt chunk / power cut.

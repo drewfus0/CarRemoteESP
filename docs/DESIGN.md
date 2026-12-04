@@ -13,7 +13,7 @@ Back end: Firebase Realtime Database + static web page.
 ### 0.1 SIM and modem: Cat-1 is the right choice
 The SIM is the **Lemon Mobile IoT SIM** (lemonmobile.com.au/products/iot-sim-card-australia): standard 4G LTE, **data only (no voice/SMS)**, APN `mobile`, advertised as multi-network **Telstra + Optus**. It explicitly does **not** support LTE-M or NB-IoT. So the Cat-1 SIM7670G is the correct modem; an LTE-M board would *not* work with this SIM.
 
-- **Phase 0 result:** Cat-1 registration, data and HTTP all work. The ICCID (`89852…`) shows a Hong Kong-issued roaming SIM. It attached to **505-03 (Vodafone AU) on band 5**, which is *neither* of the advertised networks (Telstra = 505-01, Optus = 505-02). Ask Lemon whether Vodafone is an intended partner, and test whether Telstra/Optus are reachable (PHASE0.md follow-up).
+- **Phase 0 result:** Cat-1 registration, data and HTTP all work. The ICCID (`89852…`) shows a Hong Kong-issued roaming SIM. It attached to **505-03 (Vodafone AU) on band 5**, which is *neither* of the advertised networks (Telstra = 505-01, Optus = 505-02). Ask Lemon whether Vodafone is an intended partner, and test whether Telstra/Optus are reachable (PHASE0.md follow-up). *Update 2026-11-13:* on the first drive test the modem registered on **505-01 (Telstra)** for a while, so the SIM is allowed there; Optus is still unseen.
 - **No SMS:** the SMS fallback idea is dropped. All commands go over data.
 - **Plan validity started on first connection (2026-11-09).** Note the expiry date and set a reminder to renew; the SIM just stops when it lapses.
 - **Measured on your board:** module **SIM7670G-MNGV**, firmware `SIM767XM5_B01V01_241209`. It accepts `AT+CPSMS` (PSM) and `AT+CEDRXS` (eDRX), but roaming IoT SIMs rarely get these from the visited network. Check `AT+CPSMS?` / `AT+CEDRXRDP` in Phase 2. The power budget below doesn't rely on them.
@@ -188,6 +188,23 @@ The alternative is to keep the modem registered in DRX sleep (`AT+CSCLK=1` with 
 **Toolchain:** PlatformIO + Arduino-ESP32 (core 2.0.17 / ESP-IDF 4.4 via espressif32 6.12.0), using FreeRTOS tasks. Modem via our own small driver (`firmware/lib/Sim7670`): AT commands plus the module's **TLS socket** (`AT+CCHOPEN/CCHSEND`), with HTTP/1.1 built in firmware. *Decided in Phase 1:* the module's HTTP commands cap URLs at ~600 characters, too short for a Firebase ID token in `?auth=`. The TLS socket also gives true `PATCH` and keep-alive reuse. TLS still runs on the module, so the ESP32 needs no mbedTLS for transport.
 
 ### 4.1 Modules
+*Planned layout (kept for reference).* **As built (firmware `phase2.5-0.19`)**, power, modes, commands and the check-in live in `src/app/main.cpp`; the rest is split as:
+```
+src/app/
+  main.cpp            states (moving / parked / shutdown), check-in, commands, settings, sleep
+  config.h            intervals, thresholds, FW_VERSION
+  firebase.cpp/.h     sign-in, token refresh, RTDB REST over any HttpsTransport
+  wifi_link.cpp/.h    known-network connect (cached BSSID/channel), WifiHttps with Google root CAs
+  stream.cpp/.h       live command stream (Firebase SSE) over cellular or Wi-Fi
+  sensors.cpp/.h      MAX17048 gauge, SHT40 / BME280 / BMP280, LIS2DH12 motion
+  ota.cpp/.h          chunked OTA from RTDB, SHA-256, rollback
+  log.cpp/.h          RTC ring-buffer log, uploaded on request or after a crash
+  status_led.cpp/.h   WS2812 colour per phase, phase code on GPIO 14/39/41/42
+lib/Sim7670/          AtPort, Modem (GPIO21 power, attach, GNSS), TlsClient (CCH* TLS + HTTP/1.1)
+```
+Not written yet: `fob`, `security` (signatures), `ble`.
+
+Original plan:
 ```
 src/
   main.cpp            boot, mode state machine, sleep decisions
@@ -221,6 +238,7 @@ DRIVING mode doesn't sleep. It runs tasks: `gnssTask` (1 Hz read, 60 s report), 
 `lock`, `unlock`, `locate` (force a GNSS fix next cycle), `fastpoll` (30 s polling for 10 min), `ble_on` (enable BLE for 30 min), `set_interval`, `ota_check`. Only `lock`/`unlock` need signing beyond Firebase rules, but signing everything is simpler.
 
 ### 4.4 Firebase data model
+*Original sketch below.* The real paths are `/cars/<car>/{status, history, cmd, ack, alerts, config, diag, log, wifiscan, otaStatus}`, `/ota/<car>/{manifest, chunks}` and `/acl/<car>/{owner, device}`; see `web/database.rules.json`, and the site's `/data.html` page for every field. Rules use the per-car ACL instead of hard-coded UIDs.
 ```
 /cars/crz/status      {ts, lat, lon, hdop, fixTs, cabinC, battMv, carMv, ign, mode, rssi, fw}
 /cars/crz/history/<ts> {lat, lon, cabinC, battMv}      ← device writes; web prunes > 30 days
@@ -304,7 +322,7 @@ Threats: someone writes a command to Firebase (stolen Firebase creds, misconfigu
 | **0. Bench bring-up** | Board + SIM + antennas on USB. AT terminal. | **Done 2026-11-09:** all checks pass (see PHASE0.md). GNSS fix outdoors (`AT+CGNSSPWR=1`, `AT+CGNSSINFO`). Chip variant confirmed (§0.2). |
 | **1. Cloud pipeline** | Firebase project, rules, device user, HTTPS PATCH/GET via modem. Static page with map. See PHASE1.md. **Core loop working 2026-11-09:** live status on carremote-crz.web.app, ping → pong. | Page shows live position/temp from the bench, updated every minute. |
 | **2. Power** | Deep-sleep cycle, modes, motion wake, PPK2 measurements. See PHASE2.md. **Firmware done and bench-tested 2026-11-09;** current measured 2026-11-15/16 with the PPK2 (§3.3: ~8.3 mA parked on Wi-Fi, ~12.8 mA on cellular). LIS2DH12 motion wake and BME280 fitted. ⏳ 7-day run blocked: the current 18650 ("NACCON 2600") went 83 → 2 % in ~17 h parked, far beyond the measured budget; check the real current in series with the cell (PPK2 ampere mode), likely replace the cell. ⏳ PC817 ignition input not wired yet. | Measured PARKED_STILL average current recorded here. 7-day bench run on the 18650 with logs. |
-| **2.5 Improvements** | No new hardware: LED off in sleep, trip state kept through power loss, cabin heat alert, board heat protection, debug commands (diag/reboot/fake battery/fake board temp), command stream in moved mode. **Part 2:** Wi-Fi check-ins when parked (modem radio off at home), remote log, OTA updates with rollback, for untethered testing. See PHASE2_5.md. **Built 2026-11-10** (phase2.5-0.1), now at phase2.5-0.16 (also GPIO21 modem power, motion confirmation, GPS watchdog, trip table). All Part 1 manual checks passed by 2026-11-21. Left: moved-alert suppression across a power cut with a real move (A2), `moved_wifi` with the router off, OTA corrupt chunk / power cut. | Every item's test passes and is recorded in PHASE2_5.md. |
+| **2.5 Improvements** | No new hardware: LED off in sleep, trip state kept through power loss, cabin heat alert, board heat protection, debug commands (diag/reboot/fake battery/fake board temp), command stream in moved mode. **Part 2:** Wi-Fi check-ins when parked (modem radio off at home), remote log, OTA updates with rollback, for untethered testing. See PHASE2_5.md. **Built 2026-11-10** (phase2.5-0.1), now at phase2.5-0.19 (also GPIO21 modem power, motion confirmation, GPS and modem-restart watchdogs, trip table, LED colour per phase, PPK2 phase markers). All Part 1 manual checks passed by 2026-11-21. Left: moved-alert suppression across a power cut with a real move (A2), `moved_wifi` with the router off, OTA corrupt chunk / power cut. | Every item's test passes and is recorded in PHASE2_5.md. |
 | **3. Fob interface (bench)** | Fob mod (§2.2), PhotoMOS drive, fob power gating. | 100 lock/unlock presses near the car with 100 % response. Fob draws 0 µA when idle. |
 | **4. Security** | Enrolment, signing in browser, verification on device, seq/exp, rate limits. | Replayed, expired, modified and unsigned commands all refused (write test cases for each). |
 | **5. In-car trial (boot)** | Powered from the 12 V accessory socket via a USB-C adapter. GNSS antenna on the parcel shelf. | 2 weeks unattended: no lock-ups, commands work within one interval, battery behaves per budget. |
@@ -326,7 +344,8 @@ Threats: someone writes a command to Firebase (stolen Firebase creds, misconfigu
 ## 9. Risks, failure modes, open questions
 
 **Risks / failure modes**
-- SIM won't attach on Cat-1 → change board (§0.1). *Biggest open risk; test first.*
+- ~~SIM won't attach on Cat-1~~: resolved in Phase 0, it attaches and carries data (§0.1).
+- Weak or high-resistance 18650 → brownouts on modem/Wi-Fi peaks and days of runtime lost (seen with the NACCON cell, PHASE2.md). Use a genuine low-resistance cell.
 - Board ESP32 variant rated 65 °C → heat resets in summer (§0.2).
 - Li-ion charging in heat → cell degradation; worst case, thermal event. Use the temp guard, a quality cell and the coolest location (§3.4).
 - Prepaid SIM plan lapses → device silently goes dark. Set a calendar reminder; the web page flags "last seen > 1 h".
@@ -337,8 +356,8 @@ Threats: someone writes a command to Firebase (stolen Firebase creds, misconfigu
 - Device unlocks the car unexpectedly (bug) → the car auto-relocks in ~30 s. Rate limits and signature checks are the defence; test Phase 4 thoroughly.
 
 **Open questions for you**
-1. Result of the Phase 0 SIM attach test on Cat-1.
-2. ESP32-S3**R2** or **R8** on your board?
+1. Result of the Phase 0 SIM attach test on Cat-1. **Answered:** works (PHASE0.md).
+2. ESP32-S3**R2** or **R8** on your board? **Answered:** S3R8 (PHASE0.md).
 According to the official Waveshare documentation for this board, the core SoC integrates 8 MB of stacked Octal PSRAM (along with 16 MB external Flash), which corresponds to the R8 variant.
 3. iPhone or Android (decides the BLE approach)?
 Android
