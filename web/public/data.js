@@ -511,12 +511,12 @@ function renderHistDay(pts) {
     top.length ? el("span", { class: "chip" }, `Top speed ${Math.max(...top)} km/h`) : null);
 
   const extraKeys = [...new Set(pts.flatMap(([, v]) => Object.keys(v)).filter((k) => !HIST_KNOWN.has(k)))];
-  const head = el("tr", {}, el("th", {}, "Time"), ...HIST_COLS.map(([k, l]) => el("th", {}, l)), el("th", {}, "Note"),
+  const head = el("tr", {}, el("th", {}, "Date"), el("th", {}, "Time"), ...HIST_COLS.map(([k, l]) => el("th", {}, l)), el("th", {}, "Note"),
     ...extraKeys.map((k) => el("th", {}, k, el("small", {}, "not described"))));
   const body = el("tbody");
   for (const [t, v] of [...pts].reverse()) {
     const note = v.stale ? "GPS lost: last fix repeated" : v.est ? "saved parked spot" : v.lat == null ? "no position" : "";
-    body.append(el("tr", {}, el("td", {}, clock(t * 1000)),
+    body.append(el("tr", {}, el("td", {}, new Date(t * 1000).toLocaleDateString([], { dateStyle: "medium" })), el("td", {}, clock(t * 1000)),
       ...HIST_COLS.map(([k, , fmt]) => el("td", {}, v[k] == null ? "" : fmt(v[k], v))),
       el("td", { class: v.stale ? "warn" : "muted" }, note),
       ...extraKeys.map((k) => el("td", {}, v[k] == null ? "" : JSON.stringify(v[k])))));
