@@ -26,6 +26,7 @@ A telematics and remote lock/unlock unit for a 2011 Honda CR-Z, built on a **Wav
 | [docs/PHASE1.md](docs/PHASE1.md) | Firebase project setup, rules, web page, first cloud loop |
 | [docs/PHASE2.md](docs/PHASE2.md) | Power states, deep sleep, sensors, PPK2 measurements, trip tests, current findings |
 | [docs/PHASE2_5.md](docs/PHASE2_5.md) | Improvements A1–A9 (LED, trip state, heat, debug commands, Wi-Fi, remote log, OTA) and their test results |
+| [docs/NOTES.md](docs/NOTES.md) | Your own working notes: dated entries, ideas, questions, parts |
 | [docs/device-flow.html](docs/device-flow.html) | Flow chart of a wake / check-in |
 | [docs/ppk2_logic_pinout.csv](docs/ppk2_logic_pinout.csv), [docs/ppk2_phase_codes.csv](docs/ppk2_phase_codes.csv) | PPK2 logic port wiring and phase codes (firmware 0.19+) |
 | [docs/pin-out back.png](<docs/pin-out back.png>) | Board header pinout |

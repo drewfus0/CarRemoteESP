@@ -1,0 +1,5 @@
+- Publish OTA updates from `firmware/` with `python tools/ota_publish.py`, then trigger them from the Debug panel.
+- Deploy the page and rules from `web/` with `firebase deploy --only database,hosting`.
+- Change thresholds and intervals in `firmware/src/app/config.h`.
+- Use `pio run -e app` for the device firmware; `bringup` is the Phase 0 console.
+- Keep device credentials in `firmware/include/secrets.h`, copied from `secrets.example.h`.
