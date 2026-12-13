@@ -36,6 +36,7 @@ struct WifiCache {
 RTC_NOINIT_ATTR static WifiCache cache;  // also kept through restarts (live mode); magic-checked
 static constexpr uint32_t CACHE_MAGIC = 0x51F10001;
 static int curIdx = -1;
+static bool homeAbsent_ = false;  // see wifilink::homeAbsent()
 
 static void cacheInit() {
   if (cache.magic != CACHE_MAGIC) {
@@ -60,6 +61,7 @@ bool up() { return curIdx >= 0 && WiFi.status() == WL_CONNECTED; }
 String ssid() { return up() ? String(NETS[curIdx].ssid) : String(); }
 int rssi() { return up() ? WiFi.RSSI() : 0; }
 bool onHome() { return up() && NETS[curIdx].home; }
+bool homeAbsent() { return homeAbsent_; }
 
 bool lastWasHome() { cacheInit(); return cache.lastWasHome; }
 void setLastWasHome(bool home) { cacheInit(); cache.lastWasHome = home; }
@@ -76,6 +78,7 @@ bool connect(uint32_t timeoutMs) {
   if (!configured()) return false;
   cacheInit();
   if (up()) return true;
+  homeAbsent_ = false;
   uint32_t now = nowEpoch();
   if (cache.skipUntil && now && now < cache.skipUntil) {
     LOG("[wifi] skipping (failed recently)\n");
@@ -90,7 +93,10 @@ bool connect(uint32_t timeoutMs) {
   if (cache.idx >= 0 && cache.idx < NET_COUNT && cache.channel > 0) {
     const WifiNet& n = NETS[cache.idx];
     WiFi.begin(n.ssid, n.pass, cache.channel, cache.bssid);
-    if (waitConnected(min<uint32_t>(deadline, millis() + 4000))) curIdx = cache.idx;
+    if (waitConnected(min<uint32_t>(deadline, millis() + 4000))) {
+      curIdx = cache.idx;
+      homeAbsent_ = !n.home;  // straight onto a non-home network: not at home
+    }
     else WiFi.disconnect(false, false);
   }
 
@@ -98,8 +104,10 @@ bool connect(uint32_t timeoutMs) {
   if (curIdx < 0 && (int32_t)(deadline - millis()) > 1500) {
     int found = WiFi.scanNetworks(false, false, false, 120);
     int best = -1, bestNet = -1, bestRssi = -1000;
+    bool homeSeen = false;
     for (int i = 0; i < found; i++) {
       for (int k = 0; k < NET_COUNT; k++) {
+        if (WiFi.SSID(i) == NETS[k].ssid && NETS[k].home) homeSeen = true;
         if (WiFi.SSID(i) == NETS[k].ssid && WiFi.RSSI(i) > bestRssi) {
           best = i;
           bestNet = k;
@@ -107,6 +115,8 @@ bool connect(uint32_t timeoutMs) {
         }
       }
     }
+    homeAbsent_ = found > 0 && !homeSeen;
+    LOG("[wifi] scan: %d network(s), home %s\n", found < 0 ? 0 : found, homeSeen ? "seen" : "not seen");
     if (best >= 0) {
       int32_t ch = WiFi.channel(best);
       uint8_t bssid[6];

@@ -95,7 +95,8 @@ struct HistPoint {
   uint16_t battRestMv;  // battery voltage used for mode decisions (see decisionMv), 0 = none
 };
 // HP_STALE: the position is the last fix, but that fix is older than HIST_STALE_S.
-enum : uint8_t { HP_POS = 1, HP_EST = 2, HP_CABIN = 4, HP_STALE = 8 };
+// HP_FAILED: taken on a check-in that couldn't reach the server (0.20), sent later.
+enum : uint8_t { HP_POS = 1, HP_EST = 2, HP_CABIN = 4, HP_STALE = 8, HP_FAILED = 16 };
 
 struct RtcState {
   uint32_t magic;
@@ -1258,6 +1259,48 @@ static void addHistory(JsonDocument& doc, const HistPoint& p) {
   if (p.flags & HP_CABIN) h["cabinC"] = serialized(String(p.cabinC10 / 10.0f, 1));
   if (p.battMv) h["battMv"] = p.battMv;
   if (p.battRestMv && p.battRestMv != p.battMv) h["battRestMv"] = p.battRestMv;
+  if (p.flags & HP_FAILED) h["net"] = "failed";
+}
+
+// This run's history point: battery and temperature always; position only once we've had a fix
+// since boot, or the saved parked spot (marked est) so the page can start the next trip there.
+static HistPoint makePoint(uint32_t now, bool hasBatt, int mv, float pct, bool hasCabin, float cabinC) {
+  HistPoint p{};
+  p.t = now;
+  if (rtc.lastFixEpoch) {
+    p.latE6 = lround(rtc.lat * 1e6);
+    p.lonE6 = lround(rtc.lon * 1e6);
+    p.flags |= HP_POS;
+    // Trip test 2026-11-18: GPS stopped on the drive home and every report repeated the last
+    // fix, which looked like the car standing still. Mark positions that aren't fresh.
+    if (rtc.lastFixEpoch < 2 || now - rtc.lastFixEpoch > HIST_STALE_S) p.flags |= HP_STALE;
+    else p.speedKmh = (uint8_t)constrain(lroundf(rtc.speedKmh), 0, 254);
+  } else if (rtc.trip.anchorSet) {
+    p.latE6 = lround(rtc.trip.anchorLat * 1e6);
+    p.lonE6 = lround(rtc.trip.anchorLon * 1e6);
+    p.flags |= HP_POS | HP_EST;
+  }
+  p.mode = (uint8_t)mode;
+  if (hasCabin) {
+    p.cabinC10 = (int16_t)lroundf(cabinC * 10);
+    p.flags |= HP_CABIN;
+  }
+  if (hasBatt) p.battMv = (uint16_t)mv;
+  p.battRestMv = (uint16_t)restMv;
+  p.battPct = hasBatt ? (uint8_t)constrain(lroundf(pct), 0, 100) : 255;
+  p.awakeS = (uint16_t)min<uint32_t>(millis() / 1000, 65535);
+  return p;
+}
+
+// Keep a point for the next report that gets through; drop the oldest when full.
+static void keepPoint(const HistPoint& p) {
+  if (rtc.histCount == HIST_BUF) {
+    rtc.histHead = (rtc.histHead + 1) % HIST_BUF;
+    rtc.histCount--;
+  }
+  rtc.hist[(rtc.histHead + rtc.histCount) % HIST_BUF] = p;
+  rtc.histCount++;
+  LOG("[report] point kept for later (%u waiting)\n", rtc.histCount);
 }
 
 // One write with everything: status, history, alerts, plus the latest command's ack and the
@@ -1369,33 +1412,7 @@ static bool report(bool pollCmd) {
 
   // History: this report's point, plus up to HIST_BATCH points left over from failed reports.
   HistPoint cur{};
-  if (now) {
-    // Always log battery/temperature; position only once we've had a fix since boot, or the
-    // saved parked spot (marked est) so the page can start the next trip where the car sat.
-    cur.t = now;
-    if (rtc.lastFixEpoch) {
-      cur.latE6 = lround(rtc.lat * 1e6);
-      cur.lonE6 = lround(rtc.lon * 1e6);
-      cur.flags |= HP_POS;
-      // Trip test 2026-11-18: GPS stopped on the drive home and every report repeated the last
-      // fix, which looked like the car standing still. Mark positions that aren't fresh.
-      if (rtc.lastFixEpoch < 2 || now - rtc.lastFixEpoch > HIST_STALE_S) cur.flags |= HP_STALE;
-      else cur.speedKmh = (uint8_t)constrain(lroundf(rtc.speedKmh), 0, 254);
-    } else if (rtc.trip.anchorSet) {
-      cur.latE6 = lround(rtc.trip.anchorLat * 1e6);
-      cur.lonE6 = lround(rtc.trip.anchorLon * 1e6);
-      cur.flags |= HP_POS | HP_EST;
-    }
-    cur.mode = (uint8_t)mode;
-    if (hasCabin) {
-      cur.cabinC10 = (int16_t)lroundf(cabinC * 10);
-      cur.flags |= HP_CABIN;
-    }
-    if (hasBatt) cur.battMv = (uint16_t)mv;
-    cur.battRestMv = (uint16_t)restMv;
-    cur.battPct = hasBatt ? (uint8_t)constrain(lroundf(pct), 0, 100) : 255;
-    cur.awakeS = (uint16_t)min<uint32_t>(millis() / 1000, 65535);
-  }
+  if (now) cur = makePoint(now, hasBatt, mv, pct, hasCabin, cabinC);
   int backlog = min<int>(rtc.histCount, HIST_BATCH);
   for (int i = 0; i < backlog; i++) addHistory(doc, rtc.hist[(rtc.histHead + i) % HIST_BUF]);
   if (now) addHistory(doc, cur);
@@ -1428,14 +1445,8 @@ static bool report(bool pollCmd) {
       LOG("[report] sent %d buffered points (%u still waiting)\n", backlog, rtc.histCount);
     }
   } else if (now) {
-    // Keep this point for the next report that gets through; drop the oldest when full.
-    if (rtc.histCount == HIST_BUF) {
-      rtc.histHead = (rtc.histHead + 1) % HIST_BUF;
-      rtc.histCount--;
-    }
-    rtc.hist[(rtc.histHead + rtc.histCount) % HIST_BUF] = cur;
-    rtc.histCount++;
-    LOG("[report] point kept for later (%u waiting)\n", rtc.histCount);
+    cur.flags |= HP_FAILED;
+    keepPoint(cur);
   }
   if (ok && now) alertCount = 0;
   if (ok) {
@@ -1655,11 +1666,30 @@ static void verifyNewFirmware() {
 
 // One check-in for the sleeping modes, then back to sleep (or on into an awake mode if a command
 // changed things).
-static void parkedCheckIn() {
-  if (!ensureParkedLink()) {
-    if (rtc.failStreak < 255) rtc.failStreak++;
-    goToSleep(min(intervalFor(mode) ? intervalFor(mode) : CRIT_SLEEP_S, FAILED_CHECKIN_RETRY_S));
+// A parked check-in that didn't get its report through (0.20): keep this run's point so history
+// has no gap, then sleep with back-off. Before 0.20 every failure retried after 120 s; with Wi-Fi
+// skipped and LTE failing (2026-12-11) that was a 64 s modem run, ~1 mAh, every 2 minutes.
+[[noreturn]] static void failedCheckIn(bool keep) {
+  if (rtc.failStreak < 255) rtc.failStreak++;
+  uint32_t now = nowEpoch();
+  if (keep && now) {
+    int mv;
+    float pct, cabinC, rh;
+    bool hasBatt = readBattery(mv, pct);
+    bool hasCabin = sensors.readCabin(cabinC, rh);
+    HistPoint p = makePoint(now, hasBatt, mv, pct, hasCabin, cabinC);
+    p.flags |= HP_FAILED;
+    keepPoint(p);
   }
+  uint32_t normal = intervalFor(mode) ? intervalFor(mode) : CRIT_SLEEP_S;
+  uint32_t backoff = FAILED_CHECKIN_RETRY_S << min<uint8_t>(rtc.failStreak - 1, FAILED_CHECKIN_MAX_DOUBLINGS);
+  uint32_t s = min(normal, backoff);
+  LOG("[checkin] failed %u in a row; next try in %lus\n", rtc.failStreak, (unsigned long)s);
+  goToSleep(s);
+}
+
+static void parkedCheckIn() {
+  if (!ensureParkedLink()) failedCheckIn(true);
   fb.ensureToken();  // after a power-on this also sets the clock
   checkRestoredAge();
   if (!cfgRev && !cfgChecked) restoreSettings();  // no settings saved (flash erased): look in /config
@@ -1681,6 +1711,9 @@ static void parkedCheckIn() {
 
   // A7: at home on Wi-Fi the car hasn't moved, so skip the GPS fix. If home Wi-Fi was there last
   // time and isn't now (no ignition), check with GPS; with no fix twice in a row, call it moved.
+  // 0.20: "isn't now" needs evidence. Wi-Fi skipped after recent failures, or a scan that found
+  // nothing at all, said nothing about where the car is; on 2026-12-11 such check-ins counted as
+  // misses and raised three false moved_wifi alerts (router or radio trouble, car at home).
   bool home = onWifi && wifilink::onHome();
   bool homeMissing = false;
   if (wifilink::configured()) {
@@ -1688,7 +1721,8 @@ static void parkedCheckIn() {
       wifilink::setLastWasHome(true);
       wifilink::setHomeMisses(0);
     } else if (wifilink::lastWasHome() && !ignitionOn() && override_ == Override::Auto) {
-      homeMissing = true;
+      if (wifilink::homeAbsent()) homeMissing = true;
+      else LOG("[wifi] home not seen, but no scan says it's gone: not counted as a miss\n");
     }
   }
   // Driving clears the parked spot (anchor). Once stopped, take it from the last fix if that fix
@@ -1727,15 +1761,13 @@ static void parkedCheckIn() {
       }
     }
   }
-  if (millis() / 1000 > PARKED_AWAKE_LIMIT_S) goToSleep(FAILED_CHECKIN_RETRY_S);
+  if (millis() / 1000 > PARKED_AWAKE_LIMIT_S) failedCheckIn(true);
   if (decideMode() == Mode::Moving) mode = Mode::Moving;  // GPS (or Wi-Fi) says the car moved
 
-  bool ok = report(false);  // the command was read above
+  bool ok = report(false);  // the command was read above (a failed report keeps its own point)
   if (ok) {
     if (rtc.failStreak >= 3) uploadLog("after failed check-ins");
     rtc.failStreak = 0;
-  } else if (rtc.failStreak < 255) {
-    rtc.failStreak++;
   }
   if (ok && rtc.battLow && mode != Mode::Shutdown) rtc.lowBattAlerted = true;
   // Slow commands, after the report has acked them.
@@ -1756,7 +1788,8 @@ static void parkedCheckIn() {
     return;
   }
   mode = next;
-  goToSleep(ok ? sleepFor(intervalFor(next)) : FAILED_CHECKIN_RETRY_S);
+  if (!ok) failedCheckIn(false);
+  goToSleep(sleepFor(intervalFor(next)));
 }
 
 // ---------------------------------------------------------------------------
@@ -1764,24 +1797,34 @@ static void parkedCheckIn() {
 
 // A motion wake: keep watching the accelerometer (modem still off, ~40 mA) until motion repeats
 // MOTION_CONFIRM_EVENTS more times within MOTION_CONFIRM_S. A car pulling away keeps triggering
-// it; a knock on the desk or a door closing doesn't.
+// it; a knock on the desk or a door closing doesn't. 0.20: the events must also spread over
+// MOTION_CONFIRM_SPAN_S, and the log gives the peak change in acceleration for tuning.
 static bool confirmMotion() {
   sensors.armMotion(MOTION_THRESHOLD_MG, MOTION_DURATION_SAMPLES);  // clears the latch, re-references the high-pass filter
   uint8_t events = 0;
-  uint32_t t0 = millis();
+  uint32_t t0 = millis(), firstMs = 0;
+  int16_t x0 = 0, y0 = 0, z0 = 0, x, y, z;
+  bool haveRef = sensors.readAccelMg(x0, y0, z0);
+  int peak = 0;
   while (millis() - t0 < MOTION_CONFIRM_S * 1000UL) {
     esp_task_wdt_reset();
     if (ignitionOn()) return true;
+    if (haveRef && sensors.readAccelMg(x, y, z))
+      peak = max(peak, max(abs(x - x0), max(abs(y - y0), abs(z - z0))));
     if (digitalRead(PIN_MOTION_INT) == LOW && sensors.motionLatched()) {
-      if (++events >= MOTION_CONFIRM_EVENTS) {
-        LOG("[motion] confirmed in %lus\n", (millis() - t0) / 1000);
+      uint32_t at = millis() - t0;
+      if (!events) firstMs = at;
+      ++events;
+      LOG("[motion] event %u at %.1fs, peak %d mg\n", events, at / 1000.0f, peak);
+      if (events >= MOTION_CONFIRM_EVENTS && at - firstMs >= MOTION_CONFIRM_SPAN_S * 1000UL) {
+        LOG("[motion] confirmed in %lus\n", (unsigned long)(at / 1000));
         return true;
       }
       delay(300);  // count bumps, not samples
     }
     delay(50);
   }
-  LOG("[motion] only %u more event(s) in %lus: not a drive\n", events, MOTION_CONFIRM_S);
+  LOG("[motion] %u more event(s) in %lus, peak %d mg: not a drive\n", events, (unsigned long)MOTION_CONFIRM_S, peak);
   return false;
 }
 

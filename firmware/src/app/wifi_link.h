@@ -30,6 +30,10 @@ void off();
 String ssid();
 int rssi();
 bool onHome();  // connected to a network marked "home"
+// Whether this run's connect() positively saw that home isn't here: it connected to a non-home
+// network, or a scan found other networks but no home one. False when Wi-Fi was skipped, the scan
+// didn't run or found nothing at all (radio or shielding, not a move), or home was seen (0.20).
+bool homeAbsent();
 
 // Whether the last check-in was on a home network (kept through deep sleep).
 bool lastWasHome();
