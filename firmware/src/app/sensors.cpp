@@ -13,6 +13,7 @@ static constexpr uint8_t LIS_CTRL1 = 0x20, LIS_CTRL2 = 0x21, LIS_CTRL3 = 0x22, L
 static constexpr uint8_t LIS_CTRL5 = 0x24, LIS_CTRL6 = 0x25, LIS_REFERENCE = 0x26;
 static constexpr uint8_t LIS_INT1_CFG = 0x30, LIS_INT1_SRC = 0x31, LIS_INT1_THS = 0x32,
                          LIS_INT1_DUR = 0x33;
+static constexpr uint8_t LIS_OUT_X_L = 0x28;
 
 bool Sensors::write8(uint8_t addr, uint8_t reg, uint8_t v) {
   Wire.beginTransmission(addr);
@@ -185,6 +186,16 @@ void Sensors::armMotion(uint16_t thresholdMg, uint8_t durationSamples) {
   read8(accelAddr_, LIS_REFERENCE, ref);  // resets the high-pass filter to the current position
   write8(accelAddr_, LIS_INT1_CFG, 0x2A);  // OR of X/Y/Z high events
   motionLatched();
+}
+
+bool Sensors::readAccelMg(int16_t& x, int16_t& y, int16_t& z) {
+  uint8_t d[6];
+  if (!accelAddr_ || !readN(accelAddr_, LIS_OUT_X_L | 0x80, d, 6)) return false;  // 0x80: auto-increment
+  // Low-power mode is 8-bit, left-justified in the high byte: 16 mg per step at +/-2 g.
+  x = (int8_t)d[1] * 16;
+  y = (int8_t)d[3] * 16;
+  z = (int8_t)d[5] * 16;
+  return true;
 }
 
 bool Sensors::motionLatched() {

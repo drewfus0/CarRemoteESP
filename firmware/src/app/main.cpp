@@ -742,6 +742,19 @@ static bool ensureParkedLink() {
   return ensureNetwork(60000);
 }
 
+// Confirmed motion while parked at home (0.20): if home Wi-Fi still connects, the car hasn't
+// gone anywhere (someone leaning on it, a door, the board handled). Wi-Fi is left up for the
+// check-in. Skipped Wi-Fi or no home network means "can't tell", so the caller alerts as before.
+static uint32_t recheckS = 0;  // >0: this check-in sleeps at most this long (motion at home)
+static bool homeWifiNow() {
+  if (!wifilink::configured() || !wifilink::lastWasHome()) return false;
+  led(Led::Wifi);
+  if (!wifilink::connect(8000)) return false;
+  if (wifilink::onHome()) return true;
+  wifilink::off();  // on some other network: not home, and tracking runs on cellular
+  return false;
+}
+
 static void setGnss(bool on) {
   if (on == gnssOn) return;
   if (on && !modemUp()) return;  // powers the modem if needed
@@ -1664,8 +1677,6 @@ static void verifyNewFirmware() {
   ota::rollback("no successful report within 10 min");
 }
 
-// One check-in for the sleeping modes, then back to sleep (or on into an awake mode if a command
-// changed things).
 // A parked check-in that didn't get its report through (0.20): keep this run's point so history
 // has no gap, then sleep with back-off. Before 0.20 every failure retried after 120 s; with Wi-Fi
 // skipped and LTE failing (2026-12-11) that was a 64 s modem run, ~1 mAh, every 2 minutes.
@@ -1688,6 +1699,8 @@ static void verifyNewFirmware() {
   goToSleep(s);
 }
 
+// One check-in for the sleeping modes, then back to sleep (or on into an awake mode if a command
+// changed things).
 static void parkedCheckIn() {
   if (!ensureParkedLink()) failedCheckIn(true);
   fb.ensureToken();  // after a power-on this also sets the clock
@@ -1789,7 +1802,9 @@ static void parkedCheckIn() {
   }
   mode = next;
   if (!ok) failedCheckIn(false);
-  goToSleep(sleepFor(intervalFor(next)));
+  uint32_t interval = intervalFor(next);
+  if (recheckS && (!interval || recheckS < interval)) interval = recheckS;
+  goToSleep(sleepFor(interval));
 }
 
 // ---------------------------------------------------------------------------
@@ -1925,6 +1940,15 @@ void setup() {
     uint32_t now = nowEpoch();
     if (now && rtc.sleepUntilEpoch > now + 30) goToSleep(rtc.sleepUntilEpoch - now);
     LOG("[motion] check-in due anyway\n");
+    ext1 = 0;
+    cause = ESP_SLEEP_WAKEUP_TIMER;
+    motionWake = false;
+  }
+  if (motionWake && !ignitionEffective() && homeWifiNow()) {
+    LOG("[motion] confirmed, but home Wi-Fi is still here: no alert, looking again in %lus\n",
+        (unsigned long)MOTION_HOME_RECHECK_S);
+    mode = (Mode)rtc.lastMode;
+    recheckS = MOTION_HOME_RECHECK_S;
     ext1 = 0;
     cause = ESP_SLEEP_WAKEUP_TIMER;
     motionWake = false;

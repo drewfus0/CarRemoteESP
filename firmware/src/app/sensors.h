@@ -27,6 +27,10 @@ class Sensors {
   // True if a motion event latched since the last call; clears the latch.
   bool motionLatched();
 
+  // Raw acceleration in mg (low-power mode: 16 mg steps, gravity included). For logging how hard
+  // a motion wake shook the board, to tune the threshold (0.20).
+  bool readAccelMg(int16_t& x, int16_t& y, int16_t& z);
+
  private:
   bool write8(uint8_t addr, uint8_t reg, uint8_t v);
   bool read8(uint8_t addr, uint8_t reg, uint8_t& v);

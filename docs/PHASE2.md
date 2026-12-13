@@ -271,3 +271,13 @@ Three more Pi power cuts (12-11 17:03-22:00, 12-12 08:22-17:43, plus a ~2 min re
 
 **Next:** unchanged. Run to shutdown (now ~12-16 to 18) for the measured usable capacity.
 
+
+## Firmware `phase2.5-0.20` (2026-12-13): fixes from the 2000 mAh battery run
+Built (`pio run -e app`), not installed yet: the battery run on 0.19 is still going.
+- **No false `moved_wifi` from "no network":** a check-in only counts as "home Wi-Fi missing" when this run's Wi-Fi attempt positively saw home was gone (a scan found other networks but no home one, or it connected straight to a non-home network). Wi-Fi skipped after recent failures, or a scan that found nothing, no longer counts. The log shows `[wifi] scan: N network(s), home seen/not seen`. On 2026-12-11 skipped check-ins counted as misses and raised 3 false alerts.
+- **Back-off after failed check-ins:** 120 → 240 → 480 s and so on, never longer than the mode's interval (10 min parked), instead of a fixed 120 s. `[checkin] failed N in a row; next try in Ns`.
+- **No history gaps on failed check-ins:** the point (battery, temperature, awake s) is kept in the RTC buffer before sleeping and sent with the next good report, marked `net: "failed"`. Before, a check-in that couldn't connect logged nothing.
+- **Motion harder to confirm:** threshold 128 → **200 mg**, duration 1 → **2 samples** (200 ms), and the 3 confirming events must span **≥ 10 s** of the 30 s window. Each event logs its time and the peak change in acceleration (`[motion] event 2 at 4.3s, peak 352 mg`) for tuning in the car.
+- **Motion at home checks Wi-Fi first:** confirmed motion with home Wi-Fi still connecting → no `moved` alert, a normal Wi-Fi check-in, and the next check-in in 2 min (`MOTION_HOME_RECHECK_S`). A car driving away is out of range by then, and driving retriggers the motion wake. Away from home, or with Wi-Fi skipped, it alerts as before.
+
+**To test (bench):** router off for 3 check-ins → no `moved_wifi`, sleeps back off, history rows with `net: failed` appear once it reconnects. Tap the desk → not confirmed (peak logged). Shake 15 s → confirmed, "home Wi-Fi is still here", no alert, check-in 2 min later. Then a short drive: `moved` within a minute or two of pulling away.
