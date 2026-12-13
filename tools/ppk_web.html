@@ -7,37 +7,43 @@
 <style>
 :root {
   color-scheme: light;
-  --bg: #f6f6f4; --surface-1: #ffffff; --border: #e3e3df; --grid: #ececea;
+  --bg: #f6f6f4; --surface-1: #ffffff; --border: #e3e3df; --grid: #ececea; --gap: rgba(0,0,0,.045);
   --text-primary: #191919; --text-secondary: #666666;
   --series-1: #257de0; --series-1-soft: rgba(37,125,224,.18);
-  --ph-1: #257de0; --ph-2: #f47230; --ph-3: #00b894; --ph-4: #f2a600; --ph-5: #ee7fac;
+  --l-awake: #257de0; --l-wifi: #f47230; --l-lte: #00b894; --l-gnss: #f2a600; --l-send: #ee7fac;
+  --l-ota: #6a4ce2; --l-result: #008a17; --l-motion: #ec4647; --l-ri: #666666;
   --live: #008a17; --select: rgba(37,125,224,.12);
 }
 @media (prefers-color-scheme: dark) {
   :root {
     color-scheme: dark;
-    --bg: #111111; --surface-1: #191919; --border: #2c2c2c; --grid: #262626;
+    --bg: #111111; --surface-1: #191919; --border: #2c2c2c; --grid: #262626; --gap: rgba(255,255,255,.05);
     --text-primary: #efefef; --text-secondary: #9c9c9c;
     --series-1: #338ced; --series-1-soft: rgba(51,140,237,.22);
-    --ph-1: #338ced; --ph-2: #e76624; --ph-3: #00a888; --ph-4: #d28e05; --ph-5: #e24d8b;
+    --l-awake: #338ced; --l-wifi: #e76624; --l-lte: #00a888; --l-gnss: #d28e05; --l-send: #e24d8b;
+    --l-ota: #9887ef; --l-result: #0aac23; --l-motion: #eb6263; --l-ri: #9c9c9c;
     --live: #0aac23; --select: rgba(51,140,237,.16);
   }
 }
 * { box-sizing: border-box; }
 body { margin: 0; font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
        background: var(--bg); color: var(--text-primary); }
-header { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; padding: 12px 16px;
+header { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; padding: 10px 16px;
          background: var(--surface-1); border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 5; }
-header h1 { font-size: 16px; margin: 0 8px 0 0; font-weight: 600; }
+header h1 { font-size: 16px; margin: 0 6px 0 0; font-weight: 600; }
 select, button { font: inherit; color: inherit; background: var(--surface-1); border: 1px solid var(--border);
                  border-radius: 6px; padding: 4px 8px; }
 button { cursor: pointer; }
 button:hover { border-color: var(--text-secondary); }
+.seg { display: inline-flex; }
+.seg button { border-radius: 0; margin-left: -1px; }
+.seg button:first-child { border-radius: 6px 0 0 6px; margin-left: 0; }
+.seg button:last-child { border-radius: 0 6px 6px 0; }
 label.chk { display: inline-flex; gap: 4px; align-items: center; color: var(--text-secondary); }
 a { color: var(--series-1); }
 .badge { font-size: 12px; padding: 1px 7px; border-radius: 10px; border: 1px solid var(--live); color: var(--live); }
 .muted { color: var(--text-secondary); }
-main { padding: 14px 16px 40px; max-width: 1400px; margin: 0 auto; }
+main { padding: 14px 16px 40px; max-width: 1500px; margin: 0 auto; }
 .tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; margin-bottom: 12px; }
 .tile { background: var(--surface-1); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
 .tile .k { font-size: 12px; color: var(--text-secondary); }
@@ -46,35 +52,36 @@ main { padding: 14px 16px 40px; max-width: 1400px; margin: 0 auto; }
 .card { background: var(--surface-1); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; margin-bottom: 12px; }
 .card h2 { font-size: 13px; font-weight: 600; margin: 0 0 4px; display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; }
 .card h2 .muted { font-weight: 400; }
-.chart { position: relative; }
 canvas { display: block; width: 100%; touch-action: none; }
-.legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; color: var(--text-secondary); margin-top: 4px; }
-.legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
 #tip { position: fixed; pointer-events: none; background: var(--surface-1); border: 1px solid var(--border);
        border-radius: 6px; padding: 6px 9px; font-size: 12px; box-shadow: 0 2px 10px rgba(0,0,0,.15);
        display: none; z-index: 10; white-space: nowrap; font-variant-numeric: tabular-nums; }
 #tip b { font-weight: 600; }
-.tabs { display: flex; gap: 4px; margin-bottom: 8px; flex-wrap: wrap; }
+#tip i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 3px; }
+.tabs { display: flex; gap: 4px; margin-bottom: 8px; flex-wrap: wrap; align-items: center; }
 .tabs button.on { background: var(--text-primary); color: var(--surface-1); border-color: var(--text-primary); }
-.tablewrap { max-height: 520px; overflow: auto; }
+.tablewrap { max-height: 560px; overflow: auto; }
 table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; font-size: 13px; }
 th, td { padding: 4px 8px; border-bottom: 1px solid var(--grid); text-align: right; white-space: nowrap; }
-th { position: sticky; top: 0; background: var(--surface-1); color: var(--text-secondary); font-weight: 500; }
-th:first-child, td:first-child, td.l, th.l { text-align: left; }
+th { position: sticky; top: 0; background: var(--surface-1); color: var(--text-secondary); font-weight: 500; z-index: 1; }
+td.l, th.l { text-align: left; }
 tbody tr:hover { background: var(--select); }
-tr.cur td { font-weight: 600; }
+tr.ses td { background: var(--bg); font-weight: 600; }
 tr.click { cursor: pointer; }
+td i.sw { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; }
 .err { color: #c62828; }
 </style>
 </head>
 <body>
 <header>
   <h1>PPK2 power log</h1>
-  <select id="run" aria-label="Run"></select>
+  <select id="session" aria-label="Session"></select>
+  <span class="seg" id="presets">
+    <button data-h="1">1 h</button><button data-h="6">6 h</button><button data-h="24">24 h</button><button data-h="168">7 d</button><button data-h="0">All</button>
+  </span>
   <span id="liveBadge" class="badge" hidden>live</span>
   <label class="chk"><input type="checkbox" id="follow" checked> follow live</label>
   <label class="chk"><input type="checkbox" id="logy"> log scale</label>
-  <button id="reset" title="Show the whole run (or double-click a chart)">Whole run</button>
   <span class="muted" id="status"></span>
 </header>
 <main>
@@ -82,21 +89,21 @@ tr.click { cursor: pointer; }
 
   <div class="card">
     <h2>Current <span class="muted" id="curNote"></span></h2>
-    <div class="chart"><canvas id="cCur" height="300"></canvas></div>
-    <div class="chart"><canvas id="cPhase" height="22"></canvas></div>
-    <div class="legend" id="legend"></div>
+    <canvas id="cCur" height="280"></canvas>
+    <h2 style="margin-top:8px">Components <span class="muted">shaded by the share of each point's time; from the phase code on the PPK2 logic port (one phase at a time) and the current itself</span></h2>
+    <canvas id="cLanes"></canvas>
   </div>
   <div class="card">
-    <h2>Charge used <span class="muted">mAh, from the start of the view</span></h2>
-    <div class="chart"><canvas id="cMah" height="150"></canvas></div>
+    <h2>Charge used <span class="muted">mAh from the start of the view; flat across gaps (no logging)</span></h2>
+    <canvas id="cMah" height="140"></canvas>
   </div>
 
   <div class="card">
     <div class="tabs" id="tabs">
       <button data-tab="runs" class="on">Runs</button>
-      <button data-tab="data">Data</button>
+      <button data-tab="lanes">Components &amp; phases</button>
       <button data-tab="wakes">Wakes</button>
-      <button data-tab="phases">Phases</button>
+      <button data-tab="data">Data</button>
       <span style="flex:1"></span>
       <span class="muted" id="dl"></span>
     </div>
@@ -109,227 +116,246 @@ tr.click { cursor: pointer; }
 const $ = (id) => document.getElementById(id);
 const css = (n) => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
 const fmt = (v, d = 2) => (v == null || !isFinite(v)) ? "–" : Number(v).toFixed(d);
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const laneColor = (key) => css("--l-" + key);
 
-// Phase codes from the logic port, grouped so five colours cover them; Off (sleep) is left blank.
-const PHASE_GROUPS = [
-  { name: "Boot", codes: [1], c: "--ph-1" },
-  { name: "Wi-Fi / LTE connect", codes: [2, 3], c: "--ph-2" },
-  { name: "GNSS", codes: [4], c: "--ph-3" },
-  { name: "Send / OTA / Live", codes: [5, 6, 7], c: "--ph-4" },
-  { name: "Result (Ok, Queued, Fail, LowBatt)", codes: [8, 9, 10, 11, 12], c: "--ph-5" },
-];
-const phaseGroup = (code) => PHASE_GROUPS.find((g) => g.codes.includes(code));
-
-const S = { runs: [], name: null, data: null, view: null, details: null, tab: "runs",
-            hoverI: -1, drag: null, timer: null, busy: false };
+const S = { runs: null, tl: null, view: null, mode: "session", sessionId: null, tab: "runs",
+            hoverI: -1, drag: null, busy: false, wakes: null, wakesKey: "" };
 
 // ---------- data ----------
 async function api(path) {
   const r = await fetch(path, { cache: "no-store" });
-  if (!r.ok) throw new Error(`${path}: ${r.status}`);
+  if (!r.ok) { let m = r.status; try { m = (await r.json()).error || m; } catch (e) {} throw new Error(m); }
   return r.json();
 }
 
 async function loadRuns() {
-  const j = await api("/api/runs");
-  S.runs = j.runs;
-  const sel = $("run");
-  const keep = S.name;
+  S.runs = await api("/api/runs");
+  const sel = $("session"), prev = sel.value;
   sel.innerHTML = "";
-  for (const r of S.runs) {
+  S.runs.sessions.forEach((s, i) => {
     const o = document.createElement("option");
-    o.value = r.name;
-    o.textContent = `${r.name.replace(/\.csv$/, "")}${r.live ? "  ● live" : ""}`;
+    o.value = i;
+    o.textContent = `${dayText(s.start)} → ${s.end - s.start > 86400 ? dayText(s.end) : timeText(s.end)} · ${s.files.length} file${s.files.length > 1 ? "s" : ""}` +
+      (s.files.includes(S.runs.live) ? "  ● live" : "");
     sel.appendChild(o);
-  }
-  if (!S.name) {
-    const live = S.runs.find((r) => r.live);
-    S.name = (live || S.runs[0] || {}).name || null;
-  }
-  if (S.name) sel.value = S.name;
+  });
+  const custom = document.createElement("option");
+  custom.value = "custom"; custom.textContent = "custom view"; custom.hidden = true;
+  sel.appendChild(custom);
+  if (S.sessionId == null) S.sessionId = S.runs.sessions.length - 1;
+  sel.value = S.mode === "session" ? S.sessionId : (prev || "custom");
+  if (S.mode !== "session") sel.value = "custom";
   if (S.tab === "runs") renderTable();
-  return keep !== S.name;
 }
 
 function points() { return Math.min(4000, Math.max(300, Math.round($("cCur").clientWidth * 1.5))); }
 
-async function loadSeries() {
-  if (!S.name || S.busy) return;
+async function loadTimeline() {
+  if (S.busy) return;
   S.busy = true;
   $("status").textContent = "loading…";
   try {
-    const q = new URLSearchParams({ name: S.name, points: points() });
+    if (!S.view && S.runs && S.runs.sessions.length) {
+      const s = S.runs.sessions[S.sessionId];
+      S.view = [s.start, s.end];
+    }
+    const q = new URLSearchParams({ points: points() });
     if (S.view) { q.set("t0", S.view[0]); q.set("t1", S.view[1]); }
-    S.data = await api("/api/series?" + q);
-    S.details = null;
+    S.tl = await api("/api/timeline?" + q);
+    S.view = S.tl.view;
     $("status").textContent = "";
     render();
-    if (S.tab === "wakes" || S.tab === "phases") loadDetails();
   } catch (e) {
-    $("status").innerHTML = `<span class="err">${e.message}</span>`;
+    $("status").innerHTML = `<span class="err">${esc(e.message)}</span>`;
   } finally { S.busy = false; }
 }
 
-async function loadDetails() {
-  if (!S.name) return;
-  const q = new URLSearchParams({ name: S.name });
-  if (S.view) { q.set("t0", S.view[0]); q.set("t1", S.view[1]); }
-  $("table").innerHTML = `<p class="muted">working…</p>`;
-  S.details = await api("/api/details?" + q);
-  renderTable();
+function setView(t0, t1, mode = "custom") {
+  S.mode = mode;
+  S.view = [t0, t1];
+  if (mode !== "session") $("session").value = "custom";
+  loadTimeline();
 }
 
-const curRun = () => S.runs.find((r) => r.name === S.name) || {};
-
-// ---------- time labels ----------
-function wallText(ws, withDate) {
-  const d = S.data && S.data.date ? new Date(S.data.date + "T00:00:00") : null;
-  if (d) {
-    const t = new Date(d.getTime() + ws * 1000);
-    const hm = t.toTimeString().slice(0, 8);
-    return withDate ? `${t.getMonth() + 1}-${String(t.getDate()).padStart(2, "0")} ${hm}` : hm;
-  }
-  const s = ((ws % 86400) + 86400) % 86400;
-  return new Date(s * 1000).toISOString().slice(11, 19);
+// ---------- time text ----------
+const pad2 = (n) => String(n).padStart(2, "0");
+function timeText(ep, secs) {
+  const d = new Date(ep * 1000);
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}` + (secs ? `:${pad2(d.getSeconds())}` : "");
 }
+function dayText(ep) {
+  const d = new Date(ep * 1000);
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${timeText(ep)}`;
+}
+function shortDay(ep) { const d = new Date(ep * 1000); return `${d.getMonth() + 1}-${pad2(d.getDate())}`; }
 function durText(s) {
   if (s == null) return "–";
   if (s < 120) return `${s.toFixed(1)} s`;
   if (s < 7200) return `${(s / 60).toFixed(1)} min`;
-  return `${Math.floor(s / 3600)} h ${String(Math.round((s % 3600) / 60)).padStart(2, "0")} m`;
+  if (s < 172800) return `${Math.floor(s / 3600)} h ${pad2(Math.round((s % 3600) / 60))} m`;
+  return `${(s / 86400).toFixed(1)} days`;
 }
 
 // ---------- tiles ----------
 function renderTiles() {
-  const s = S.data.summary;
+  const s = S.tl.summary;
+  const gap = s.span_s - (s.logged_s || 0);
   const tiles = [
-    ["Duration", durText(s.duration_s)],
+    ["Span", durText(s.span_s), gap > 60 ? `logged ${durText(s.logged_s)}` : ""],
     ["Charge used", `${fmt(s.mah, 2)} <small>mAh</small>`],
-    ["Average", `${fmt(s.avg_ma, 2)} <small>mA</small>`],
-    ["Quiet (below wake)", `${fmt(s.quiet_ma, 2)} <small>mA</small>`],
-    ["Sleep floor (p10)", `${fmt(s.floor_ma, 2)} <small>mA</small>`],
+    ["Average", `${fmt(s.avg_ma, 2)} <small>mA</small>`, "over logged time"],
+    ["Quiet (≤ 20 mA)", `${fmt(s.quiet_ma, 2)} <small>mA</small>`],
+    ["Sleep floor", `${fmt(s.floor_ma, 2)} <small>mA</small>`, S.tl.level.startsWith("100") ? "p10 of 100 ms" : "median of minute minimums"],
+    ["Awake", `${fmt(s.awake_share, 1)} <small>% of time</small>`],
     ["Peak", `${fmt(s.peak_ma, 0)} <small>mA</small>`],
     ["On 3000 mAh", `${fmt(s.days_3000, 1)} <small>days</small>`],
   ];
-  $("tiles").innerHTML = tiles.map(([k, v]) => `<div class="tile"><div class="k">${k}</div><div class="v">${v}</div></div>`).join("");
-  const zoomed = !!S.view;
-  $("curNote").textContent = `${s.start ? s.start.replace("T", " ") : ""} → ${s.end ? s.end.slice(11) : ""}` +
-    ` · one point per ${durText(S.data.step * S.data.bin_s)}` + (zoomed ? " · zoomed (double-click to reset)" : " · drag to zoom");
-  $("liveBadge").hidden = !curRun().live;
-  const n = encodeURIComponent(S.name);
-  const win = S.view ? `&t0=${S.view[0]}&t1=${S.view[1]}` : "";
-  $("dl").innerHTML = `download: <a href="/api/csv?name=${n}${win}&points=${points()}">this view (CSV)</a> · <a href="/api/raw?name=${n}">raw file</a>`;
+  $("tiles").innerHTML = tiles.map(([k, v, sub]) =>
+    `<div class="tile"><div class="k">${k}</div><div class="v">${v}</div>${sub ? `<div class="k">${sub}</div>` : ""}</div>`).join("");
+  const nf = S.tl.files.length;
+  $("curNote").textContent = `${dayText(S.view[0])} → ${dayText(S.view[1])} · ${nf} file${nf === 1 ? "" : "s"} · one point per ${durText(S.tl.bucket_s)} (${S.tl.level}) · drag to zoom, double-click to zoom out`;
+  $("liveBadge").hidden = !S.tl.live_end;
+  const win = `t0=${S.view[0]}&t1=${S.view[1]}`;
+  $("dl").innerHTML = `download this view: <a href="/api/csv?${win}&points=${points()}">CSV</a>`;
 }
 
-// ---------- charts ----------
-const PAD = { l: 56, r: 12, t: 8, b: 22 };
+// ---------- chart frame ----------
+const PAD = { l: 104, r: 12, t: 8, b: 22 };
+const LANE_H = 16;
 
-function setupCanvas(cv) {
+function setupCanvas(cv, h) {
   const dpr = window.devicePixelRatio || 1;
-  const w = cv.clientWidth, h = cv.getAttribute("height") | 0;
+  const w = cv.clientWidth;
+  h = h || (cv.getAttribute("height") | 0);
   cv.style.height = h + "px";
-  if (cv.width !== w * dpr || cv.height !== h * dpr) { cv.width = w * dpr; cv.height = h * dpr; }
+  if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) { cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr); }
   const g = cv.getContext("2d");
   g.setTransform(dpr, 0, 0, dpr, 0, 0);
   g.clearRect(0, 0, w, h);
+  g.font = "11px system-ui, sans-serif";
   return { g, w, h };
 }
 
 function xScale(w) {
-  const rows = S.data.rows;
-  const t0 = S.view ? S.view[0] : rows[0][0];
-  const t1 = S.view ? S.view[1] : rows[rows.length - 1][0] + rows[rows.length - 1][5] * S.data.bin_s;
-  const span = Math.max(t1 - t0, 0.1);
-  const pw = w - PAD.l - PAD.r;
+  const [t0, t1] = S.view;
+  const span = Math.max(t1 - t0, 1), pw = w - PAD.l - PAD.r;
   return { t0, t1, x: (t) => PAD.l + (t - t0) / span * pw, t: (x) => t0 + (x - PAD.l) / pw * span };
 }
 
-function niceStep(raw) {
-  const p = Math.pow(10, Math.floor(Math.log10(raw)));
-  for (const m of [1, 2, 2.5, 5, 10]) if (m * p >= raw) return m * p;
-  return 10 * p;
-}
-const TIME_STEPS = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400];
+const TIME_STEPS = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400, 172800, 604800];
 
-function drawXAxis(g, w, h, xs, labels) {
-  const rows = S.data.rows;
-  const w0 = rows[0][1], w1 = rows[rows.length - 1][1];
-  const span = (xs.t1 - xs.t0);
-  const want = Math.max(2, Math.floor((w - PAD.l - PAD.r) / 90));
-  const step = TIME_STEPS.find((s) => span / s <= want) || 86400;
-  g.strokeStyle = css("--grid"); g.fillStyle = css("--text-secondary");
-  g.font = "11px system-ui, sans-serif"; g.textAlign = "center"; g.textBaseline = "top";
-  // Ticks at round wall-clock times, placed at the elapsed time where the log reached them.
-  let j = 0;
-  const multiDay = (w1 - w0) > 86400 || Math.floor(w0 / 86400) !== Math.floor(w1 / 86400);
-  for (let W = Math.ceil(w0 / step) * step; W <= w1; W += step) {
-    while (j < rows.length - 1 && rows[j + 1][1] <= W) j++;
-    const a = rows[j], b = rows[Math.min(j + 1, rows.length - 1)];
-    if (b[1] < W || a[1] > W) continue;
-    const f = b[1] > a[1] ? (W - a[1]) / (b[1] - a[1]) : 0;
-    const t = a[0] + f * (b[0] - a[0]);
-    const x = xs.x(t);
-    if (x < PAD.l || x > w - PAD.r) continue;
-    g.beginPath(); g.moveTo(x + .5, PAD.t); g.lineTo(x + .5, h - PAD.b); g.stroke();
+function drawXAxis(g, w, h, xs, bottom, labels) {
+  const span = xs.t1 - xs.t0;
+  const want = Math.max(2, Math.floor((w - PAD.l - PAD.r) / 95));
+  const step = TIME_STEPS.find((s) => span / s <= want) || 604800;
+  // Ticks on round local times: shift by the time zone offset, round, shift back.
+  const tz = -new Date(xs.t0 * 1000).getTimezoneOffset() * 60;
+  g.strokeStyle = css("--grid"); g.fillStyle = css("--text-secondary"); g.lineWidth = 1;
+  g.textAlign = "center"; g.textBaseline = "top";
+  for (let T = Math.ceil((xs.t0 + tz) / step) * step - tz; T <= xs.t1; T += step) {
+    const x = Math.round(xs.x(T)) + .5;
+    g.beginPath(); g.moveTo(x, PAD.t); g.lineTo(x, bottom); g.stroke();
     if (labels) {
-      let txt = wallText(W, multiDay && W % 86400 === 0).slice(0, step < 60 ? 8 : multiDay && W % 86400 === 0 ? 11 : 5);
-      g.fillText(txt, x, h - PAD.b + 5);
+      const d = new Date(T * 1000), midnight = d.getHours() === 0 && d.getMinutes() === 0;
+      const txt = step >= 86400 || (midnight && step >= 3600) ? shortDay(T) : timeText(T, step < 60);
+      g.fillText(txt, x, bottom + 5);
     }
   }
 }
 
+// Gaps: no logging between two points (power cut, logger restart, between sessions).
+function gaps() {
+  const rows = S.tl.rows, out = [];
+  const slack = Math.max(S.tl.bucket_s * 1.5, 5);
+  const [t0, t1] = S.view;
+  if (rows.length && rows[0][0] - t0 > slack) out.push([t0, rows[0][0]]);
+  for (let i = 1; i < rows.length; i++) {
+    const end = rows[i - 1][0] + rows[i - 1][1];
+    if (rows[i][0] - end > slack) out.push([end, rows[i][0]]);
+  }
+  if (rows.length) { const e = rows[rows.length - 1][0] + rows[rows.length - 1][1]; if (t1 - e > slack) out.push([e, t1]); }
+  if (!rows.length) out.push([t0, t1]);
+  return out;
+}
+
+function drawGaps(g, xs, top, bottom, label) {
+  g.save();
+  for (const [a, b] of gaps()) {
+    const x0 = Math.max(PAD.l, xs.x(a)), x1 = Math.min(xs.x(b), g.canvas.clientWidth - PAD.r);
+    if (x1 - x0 < 1) continue;
+    g.fillStyle = css("--gap"); g.fillRect(x0, top, x1 - x0, bottom - top);
+    if (label && x1 - x0 > 70) {
+      g.fillStyle = css("--text-secondary"); g.textAlign = "center"; g.textBaseline = "top";
+      g.fillText(`no data ${durText(b - a)}`, (x0 + x1) / 2, top + 4);
+    }
+  }
+  g.restore();
+}
+
+// Lines break at gaps.
+function tracePath(g, rows, xOf, yOf) {
+  const slack = Math.max(S.tl.bucket_s * 1.5, 5);
+  g.beginPath();
+  rows.forEach((r, i) => {
+    const brk = i === 0 || r[0] - (rows[i - 1][0] + rows[i - 1][1]) > slack;
+    const x = xOf(r), y = yOf(r, i);
+    brk ? g.moveTo(x, y) : g.lineTo(x, y);
+  });
+}
+
 function drawCurrent() {
-  const cv = $("cCur");
-  const { g, w, h } = setupCanvas(cv);
-  const rows = S.data.rows;
-  if (!rows.length) { g.fillStyle = css("--text-secondary"); g.fillText("no data", 20, 20); return; }
-  const xs = xScale(w);
+  const { g, w, h } = setupCanvas($("cCur"));
+  const rows = S.tl.rows, xs = xScale(w), bottom = h - PAD.b, ph = bottom - PAD.t;
   const logy = $("logy").checked;
-  let ymax = 0, ymin = Infinity;
+  let ymax = 1, ymin = Infinity;
   for (const r of rows) { ymax = Math.max(ymax, r[4]); if (r[3] > 0) ymin = Math.min(ymin, r[3]); }
-  ymax = Math.max(ymax, 1);
-  let yv;
-  const ph = h - PAD.t - PAD.b;
-  const ticks = [];
+  let yv; const ticks = [];
   if (logy) {
-    const lo = Math.pow(10, Math.floor(Math.log10(Math.max(ymin, 0.01))));
-    const hi = Math.pow(10, Math.ceil(Math.log10(ymax)));
+    const lo = Math.pow(10, Math.floor(Math.log10(Math.max(ymin, 0.1)))), hi = Math.pow(10, Math.ceil(Math.log10(ymax)));
     const L0 = Math.log10(lo), L1 = Math.log10(hi);
     yv = (v) => PAD.t + ph - (Math.log10(Math.max(v, lo)) - L0) / (L1 - L0) * ph;
     for (let v = lo; v <= hi * 1.001; v *= 10) ticks.push(v);
   } else {
-    const step = niceStep(ymax / 5);
+    const raw = ymax / 5, p = Math.pow(10, Math.floor(Math.log10(raw)));
+    const step = [1, 2, 2.5, 5, 10].map((m) => m * p).find((s) => s >= raw);
     const top = Math.ceil(ymax / step) * step;
     yv = (v) => PAD.t + ph - v / top * ph;
     for (let v = 0; v <= top + 1e-9; v += step) ticks.push(v);
   }
-  // grid + y labels
+  drawGaps(g, xs, PAD.t, bottom, true);
   g.strokeStyle = css("--grid"); g.fillStyle = css("--text-secondary"); g.lineWidth = 1;
-  g.font = "11px system-ui, sans-serif"; g.textAlign = "right"; g.textBaseline = "middle";
+  g.textAlign = "right"; g.textBaseline = "middle";
   for (const v of ticks) {
     const y = Math.round(yv(v)) + .5;
     g.beginPath(); g.moveTo(PAD.l, y); g.lineTo(w - PAD.r, y); g.stroke();
     g.fillText(v >= 1 ? String(+v.toFixed(0)) : String(+v.toPrecision(1)), PAD.l - 6, y);
   }
-  g.save(); g.translate(12, PAD.t + ph / 2); g.rotate(-Math.PI / 2); g.textAlign = "center"; g.fillText("mA", 0, 0); g.restore();
-  drawXAxis(g, w, h, xs, true);
+  g.save(); g.translate(PAD.l - 40, PAD.t + ph / 2); g.rotate(-Math.PI / 2); g.textAlign = "center"; g.fillText("mA", 0, 0); g.restore();
+  drawXAxis(g, w, h, xs, bottom, true);
 
   g.save();
   g.beginPath(); g.rect(PAD.l, PAD.t, w - PAD.l - PAD.r, ph); g.clip();
-  // min..max band (peak of each point), then the mean line
-  if (S.data.step > 1) {
-    g.fillStyle = css("--series-1-soft");
-    g.beginPath();
-    rows.forEach((r, i) => { const x = xs.x(r[0]); i ? g.lineTo(x, yv(r[4])) : g.moveTo(x, yv(r[4])); });
-    for (let i = rows.length - 1; i >= 0; i--) g.lineTo(xs.x(rows[i][0]), yv(rows[i][3]));
-    g.closePath(); g.fill();
-  }
+  const mid = (r) => xs.x(r[0] + r[1] / 2);
+  // min..peak band per point, then the mean line
+  g.fillStyle = css("--series-1-soft");
+  const slack = Math.max(S.tl.bucket_s * 1.5, 5);
+  let seg = [];
+  const flush = () => {
+    if (seg.length) {
+      g.beginPath();
+      seg.forEach((r, i) => i ? g.lineTo(mid(r), yv(r[4])) : g.moveTo(mid(r), yv(r[4])));
+      for (let i = seg.length - 1; i >= 0; i--) g.lineTo(mid(seg[i]), yv(seg[i][3]));
+      g.closePath(); g.fill();
+    }
+    seg = [];
+  };
+  rows.forEach((r, i) => { if (i && r[0] - (rows[i - 1][0] + rows[i - 1][1]) > slack) flush(); seg.push(r); });
+  flush();
   g.strokeStyle = css("--series-1"); g.lineWidth = 1.5; g.lineJoin = "round";
-  g.beginPath();
-  rows.forEach((r, i) => { const x = xs.x(r[0]), y = yv(r[2]); i ? g.lineTo(x, y) : g.moveTo(x, y); });
+  tracePath(g, rows, mid, (r) => yv(r[2]));
   g.stroke();
-  // average reference line
-  const avg = S.data.summary.avg_ma;
+  const avg = S.tl.summary.avg_ma;
   if (avg) {
     g.setLineDash([4, 4]); g.strokeStyle = css("--text-secondary"); g.lineWidth = 1;
     const y = Math.round(yv(avg)) + .5;
@@ -340,136 +366,140 @@ function drawCurrent() {
     g.fillText(label, w - PAD.r - 4, y - 2);
   }
   g.restore();
-  drawOverlay(g, w, h, xs);
   S._yv = yv;
+  drawOverlay(g, w, h, xs, bottom, (i) => yv(rows[i][2]));
 }
 
-function drawPhase() {
-  const cv = $("cPhase");
-  const { g, w, h } = setupCanvas(cv);
-  if (!S.data.has_logic) {
-    g.fillStyle = css("--text-secondary"); g.font = "11px system-ui, sans-serif"; g.textBaseline = "middle";
-    g.fillText("no phase codes in this file (logged before fw 0.19)", PAD.l, h / 2);
-    return;
+function laneList() {
+  return S.tl.lanes.filter((l) => S.tl.has_logic || l.key === "awake");
+}
+
+function drawLanes() {
+  const lanes = laneList();
+  const h = lanes.length * LANE_H + PAD.b + 4;
+  const { g, w } = setupCanvas($("cLanes"), h);
+  const rows = S.tl.rows, xs = xScale(w), bottom = lanes.length * LANE_H + 2;
+  const col = Object.fromEntries(S.tl.lanes.map((l, i) => [l.key, 8 + i]));
+  drawGaps(g, xs, 0, bottom, false);
+  drawXAxis(g, w, h, xs, bottom, true);
+  lanes.forEach((ln, li) => {
+    const y = 2 + li * LANE_H;
+    g.fillStyle = css("--grid"); g.fillRect(PAD.l, y + LANE_H - 1, w - PAD.l - PAD.r, 1);
+    g.fillStyle = css("--text-secondary"); g.textAlign = "right"; g.textBaseline = "middle";
+    g.fillText(ln.name, PAD.l - 6, y + LANE_H / 2);
+    g.fillStyle = laneColor(ln.key);
+    const c = col[ln.key];
+    for (const r of rows) {
+      const f = r[c];
+      if (!f) continue;
+      const x0 = xs.x(r[0]), x1 = xs.x(r[0] + r[1]);
+      g.globalAlpha = 0.3 + 0.7 * Math.min(1, f);
+      g.fillRect(x0, y + 2, Math.max(1, x1 - x0), LANE_H - 5);
+    }
+    g.globalAlpha = 1;
+  });
+  if (!S.tl.has_logic) {
+    g.fillStyle = css("--text-secondary"); g.textAlign = "left"; g.textBaseline = "middle";
   }
-  const rows = S.data.rows, xs = xScale(w);
-  g.fillStyle = css("--grid"); g.fillRect(PAD.l, 4, w - PAD.l - PAD.r, h - 8);
-  for (let i = 0; i < rows.length; i++) {
-    const grp = phaseGroup(rows[i][6]);
-    if (!grp) continue;
-    const x0 = xs.x(rows[i][0]);
-    const x1 = i + 1 < rows.length ? xs.x(rows[i + 1][0]) : xs.x(rows[i][0] + rows[i][5] * S.data.bin_s);
-    g.fillStyle = css(grp.c);
-    g.fillRect(x0, 4, Math.max(1, x1 - x0), h - 8);
-  }
-  g.fillStyle = css("--text-secondary"); g.font = "11px system-ui, sans-serif";
-  g.textAlign = "right"; g.textBaseline = "middle"; g.fillText("phase", PAD.l - 6, h / 2);
-  drawOverlay(g, w, h, xs);
+  drawOverlay(g, w, h, xs, bottom, null);
 }
 
 function drawMah() {
-  const cv = $("cMah");
-  const { g, w, h } = setupCanvas(cv);
-  const rows = S.data.rows, xs = xScale(w), bin = S.data.bin_s;
-  let acc = 0; const cum = rows.map((r) => (acc += r[2] * r[5] * bin / 3600));
+  const { g, w, h } = setupCanvas($("cMah"));
+  const rows = S.tl.rows, xs = xScale(w), bottom = h - PAD.b, ph = bottom - PAD.t;
+  let acc = 0; const cum = rows.map((r) => (acc += r[2] * r[5] * 0.1 / 3600));
   S._cum = cum;
-  const top0 = Math.max(acc, 0.001), step = niceStep(top0 / 4), top = Math.ceil(top0 / step) * step;
-  const ph = h - PAD.t - PAD.b;
+  const top0 = Math.max(acc, 0.001), raw = top0 / 4, p = Math.pow(10, Math.floor(Math.log10(raw)));
+  const step = [1, 2, 2.5, 5, 10].map((m) => m * p).find((s) => s >= raw), top = Math.ceil(top0 / step) * step;
   const yv = (v) => PAD.t + ph - v / top * ph;
-  g.strokeStyle = css("--grid"); g.fillStyle = css("--text-secondary");
-  g.font = "11px system-ui, sans-serif"; g.textAlign = "right"; g.textBaseline = "middle";
+  drawGaps(g, xs, PAD.t, bottom, false);
+  g.strokeStyle = css("--grid"); g.fillStyle = css("--text-secondary"); g.textAlign = "right"; g.textBaseline = "middle";
   for (let v = 0; v <= top + 1e-9; v += step) {
     const y = Math.round(yv(v)) + .5;
     g.beginPath(); g.moveTo(PAD.l, y); g.lineTo(w - PAD.r, y); g.stroke();
     g.fillText(String(+v.toPrecision(3)), PAD.l - 6, y);
   }
-  drawXAxis(g, w, h, xs, true);
+  drawXAxis(g, w, h, xs, bottom, true);
   g.strokeStyle = css("--series-1"); g.lineWidth = 2; g.lineJoin = "round";
   g.beginPath();
-  rows.forEach((r, i) => { const x = xs.x(r[0] + r[5] * bin), y = yv(cum[i]); i ? g.lineTo(x, y) : g.moveTo(xs.x(r[0]), yv(0)), g.lineTo(x, y); });
+  rows.forEach((r, i) => {
+    const xa = xs.x(r[0]), xb = xs.x(r[0] + r[1]);
+    const before = i ? cum[i - 1] : 0;
+    i ? g.lineTo(xa, yv(before)) : g.moveTo(xa, yv(0));
+    g.lineTo(xb, yv(cum[i]));
+  });
   g.stroke();
-  drawOverlay(g, w, h, xs, (i) => yv(cum[i]));
+  drawOverlay(g, w, h, xs, bottom, (i) => yv(cum[i]));
 }
 
-function drawOverlay(g, w, h, xs, yOf) {
+function drawOverlay(g, w, h, xs, bottom, yOf) {
   if (S.drag && Math.abs(S.drag.x1 - S.drag.x0) > 2) {
     g.fillStyle = css("--select");
-    g.fillRect(Math.min(S.drag.x0, S.drag.x1), PAD.t, Math.abs(S.drag.x1 - S.drag.x0), h - PAD.t - PAD.b);
+    g.fillRect(Math.min(S.drag.x0, S.drag.x1), 0, Math.abs(S.drag.x1 - S.drag.x0), bottom);
   }
-  const i = S.hoverI;
-  if (i < 0 || !S.data.rows[i]) return;
-  const x = Math.round(xs.x(S.data.rows[i][0])) + .5;
+  const i = S.hoverI, r = S.tl.rows[i];
+  if (!r) return;
+  const x = Math.round(xs.x(r[0] + r[1] / 2)) + .5;
   g.strokeStyle = css("--text-secondary"); g.lineWidth = 1;
-  g.beginPath(); g.moveTo(x, 2); g.lineTo(x, h - (h > 40 ? PAD.b : 2)); g.stroke();
-  const y = yOf ? yOf(i) : (S._yv && h > 40 ? S._yv(S.data.rows[i][2]) : null);
-  if (y != null) {
+  g.beginPath(); g.moveTo(x, 0); g.lineTo(x, bottom); g.stroke();
+  if (yOf) {
     g.fillStyle = css("--series-1"); g.strokeStyle = css("--surface-1"); g.lineWidth = 2;
-    g.beginPath(); g.arc(x, y, 4, 0, Math.PI * 2); g.fill(); g.stroke();
+    g.beginPath(); g.arc(x, yOf(i), 4, 0, Math.PI * 2); g.fill(); g.stroke();
   }
 }
 
-function renderCharts() { if (S.data) { drawCurrent(); drawPhase(); drawMah(); } }
-
-function renderLegend() {
-  const items = [`<span><i style="background:${css("--series-1")}"></i>mean</span>`];
-  if (S.data && S.data.step > 1) items.push(`<span><i style="background:${css("--series-1-soft")}"></i>min–peak in each point</span>`);
-  if (S.data && S.data.has_logic) {
-    for (const g of PHASE_GROUPS) items.push(`<span><i style="background:${css(g.c)}"></i>${g.name}</span>`);
-    items.push(`<span><i style="background:${css("--grid")}"></i>Off / sleep</span>`);
-  }
-  $("legend").innerHTML = items.join("");
-}
+function renderCharts() { if (S.tl) { drawCurrent(); drawLanes(); drawMah(); } }
 
 function render() {
-  if (!S.data) return;
-  renderTiles(); renderLegend(); renderCharts();
-  if (S.tab === "data") renderTable();
+  if (!S.tl) return;
+  renderTiles(); renderCharts(); renderTable();
 }
 
 // ---------- hover / zoom ----------
 function rowAt(t) {
-  const rows = S.data.rows;
+  const rows = S.tl.rows;
+  if (!rows.length) return -1;
   let lo = 0, hi = rows.length - 1;
   while (lo < hi) { const m = (lo + hi + 1) >> 1; if (rows[m][0] <= t) lo = m; else hi = m - 1; }
-  return lo;
+  const r = rows[lo];
+  return t <= r[0] + r[1] + Math.max(S.tl.bucket_s, 5) ? lo : -1;
 }
 
 function onMove(ev) {
-  if (!S.data || !S.data.rows.length) return;
-  const cv = ev.currentTarget, rect = cv.getBoundingClientRect();
-  const x = ev.clientX - rect.left;
+  if (!S.tl) return;
+  const cv = ev.currentTarget, rect = cv.getBoundingClientRect(), x = ev.clientX - rect.left;
   const xs = xScale(cv.clientWidth);
   if (S.drag) S.drag.x1 = Math.max(PAD.l, Math.min(cv.clientWidth - PAD.r, x));
-  if (x < PAD.l || x > cv.clientWidth - PAD.r) { hideTip(); if (S.drag) renderCharts(); return; }
+  if (x < PAD.l || x > cv.clientWidth - PAD.r) { hideTip(); renderCharts(); return; }
   S.hoverI = rowAt(xs.t(x));
   renderCharts();
-  const r = S.data.rows[S.hoverI];
-  const lines = [`<b>${wallText(r[1], true)}</b> <span class="muted">t = ${durText(r[0])}</span>`,
-    `mean <b>${fmt(r[2], 2)} mA</b>`];
-  if (r[5] > 1) lines.push(`min ${fmt(r[3], 2)} · peak ${fmt(r[4], 0)} mA <span class="muted">(${durText(r[5] * S.data.bin_s)})</span>`);
-  else lines.push(`peak ${fmt(r[4], 0)} mA`);
+  const r = S.tl.rows[S.hoverI];
+  if (!r) { $("tip").style.display = "none"; return; }
+  const lines = [`<b>${dayText(r[0])}${r[1] < 60 ? ":" + pad2(new Date(r[0] * 1000).getSeconds()) : ""}</b> <span class="muted">${durText(r[1])}</span>`,
+    `mean <b>${fmt(r[2], 2)} mA</b>`,
+    r[5] > 1 ? `min ${fmt(r[3], 2)} · peak ${fmt(r[4], 0)} mA` : `peak ${fmt(r[4], 0)} mA`];
   if (S._cum) lines.push(`used ${fmt(S._cum[S.hoverI], 3)} mAh since view start`);
-  if (S.data.has_logic) {
-    let p = S.data.phases[r[6]] || `code${r[6]}`;
-    const flags = [r[7] ? "motion INT" : "", r[8] ? "modem RI" : ""].filter(Boolean).join(", ");
-    lines.push(`phase ${p}${flags ? " · " + flags : ""}`);
-  }
+  const active = S.tl.lanes.map((l, i) => [l, r[8 + i]]).filter(([l, f]) => f > 0)
+    .map(([l, f]) => `<i style="background:${laneColor(l.key)}"></i>${l.name}${f < 0.995 ? ` ${Math.round(f * 100)} %` : ""}`);
+  if (active.length) lines.push(active.join("<br>"));
+  if (S.tl.has_logic) lines.push(`<span class="muted">phase ${S.tl.phases_names[r[6]] || r[6]} · ${esc(S.tl.files[r[7]].name)}</span>`);
+  else lines.push(`<span class="muted">${esc(S.tl.files[r[7]].name)}</span>`);
   const tip = $("tip");
   tip.innerHTML = lines.join("<br>");
   tip.style.display = "block";
-  const tw = tip.offsetWidth;
+  const tw = tip.offsetWidth, th = tip.offsetHeight;
   tip.style.left = (ev.clientX + 14 + tw > innerWidth ? ev.clientX - tw - 14 : ev.clientX + 14) + "px";
-  tip.style.top = (ev.clientY + 14) + "px";
+  tip.style.top = Math.min(ev.clientY + 14, innerHeight - th - 8) + "px";
 }
 function hideTip() { $("tip").style.display = "none"; S.hoverI = -1; }
 
-for (const id of ["cCur", "cPhase", "cMah"]) {
+for (const id of ["cCur", "cLanes", "cMah"]) {
   const cv = $(id);
   cv.addEventListener("pointermove", onMove);
   cv.addEventListener("pointerleave", () => { hideTip(); if (!S.drag) renderCharts(); });
   cv.addEventListener("pointerdown", (ev) => {
     const x = ev.clientX - cv.getBoundingClientRect().left;
-    if (x < PAD.l) return;
+    if (x < PAD.l || !S.tl) return;
     S.drag = { x0: x, x1: x, w: cv.clientWidth };
     cv.setPointerCapture(ev.pointerId);
   });
@@ -478,71 +508,101 @@ for (const id of ["cCur", "cPhase", "cMah"]) {
     if (!d || Math.abs(d.x1 - d.x0) < 6) { renderCharts(); return; }
     const xs = xScale(d.w);
     const a = xs.t(Math.min(d.x0, d.x1)), b = xs.t(Math.max(d.x0, d.x1));
-    if (b - a < 1) { renderCharts(); return; }
-    S.view = [+a.toFixed(1), +b.toFixed(1)];
-    loadSeries();
+    if (b - a < 2) { renderCharts(); return; }
+    setView(a, b);
   });
-  cv.addEventListener("dblclick", () => { S.view = null; loadSeries(); });
+  cv.addEventListener("dblclick", () => {
+    const [a, b] = S.view, c = (a + b) / 2, half = (b - a) * 2;
+    const [lo, hi] = S.tl.range;
+    setView(Math.max(lo, c - half), Math.min(hi, c + half));
+  });
 }
 
 // ---------- tables ----------
-function table(head, rows, opts = {}) {
-  const th = head.map((h, i) => `<th class="${opts.left && opts.left.includes(i) ? "l" : ""}">${h}</th>`).join("");
-  const tb = rows.map((r) => `<tr${r.attrs || ""}>${r.cells.map((c, i) => `<td class="${opts.left && opts.left.includes(i) ? "l" : ""}">${c}</td>`).join("")}</tr>`).join("");
-  return `<table><thead><tr>${th}</tr></thead><tbody>${tb || `<tr><td colspan="${head.length}" class="muted l">nothing here</td></tr>`}</tbody></table>`;
+function table(head, rows, left = [0]) {
+  const cls = (i) => left.includes(i) ? ' class="l"' : "";
+  const th = head.map((h, i) => `<th${cls(i)}>${h}</th>`).join("");
+  const tb = rows.map((r) => `<tr${r.attrs || ""}>${r.cells.map((c, i) => `<td${cls(i)}>${c}</td>`).join("")}</tr>`).join("");
+  return `<table><thead><tr>${th}</tr></thead><tbody>${tb || `<tr><td colspan="${head.length}" class="l muted">nothing here</td></tr>`}</tbody></table>`;
 }
 
 function renderTable() {
   const el = $("table");
   if (S.tab === "runs") {
-    el.innerHTML = table(
-      ["Run", "Start", "Duration", "mAh", "Avg mA", "Quiet mA", "Floor mA", "Peak mA", "Days on 3000 mAh", "Size"],
-      S.runs.map((r) => ({
-        attrs: ` class="click${r.name === S.name ? " cur" : ""}" data-run="${r.name}"`,
-        cells: [r.name.replace(/\.csv$/, "") + (r.live ? ` <span class="badge">live</span>` : "") + (r.pending ? ` <span class="muted">(summing…)</span>` : ""),
-          r.start ? r.start.replace("T", " ") : "–", durText(r.duration_s), fmt(r.mah, 2), fmt(r.avg_ma, 2),
-          fmt(r.quiet_ma, 2), fmt(r.floor_ma, 2), fmt(r.peak_ma, 0), fmt(r.days_3000, 1),
-          `${(r.size / 1048576).toFixed(1)} MB`],
-      })), { left: [0, 1] });
-    el.querySelectorAll("tr[data-run]").forEach((tr) => tr.addEventListener("click", () => selectRun(tr.dataset.run)));
-    return;
-  }
-  if (S.tab === "data") {
-    if (!S.data) return;
-    const logic = S.data.has_logic;
-    const step = durText(S.data.step * S.data.bin_s);
-    el.innerHTML = `<p class="muted" style="margin:0 0 6px">One row per point on the chart (${step} each). Zoom in for finer rows; 100 ms is the finest.</p>` + table(
-      ["Time", "t", "Mean mA", "Min mA", "Peak mA", "mAh"].concat(logic ? ["Phase", "Motion", "RI"] : []),
-      S.data.rows.map((r) => ({ cells: [wallText(r[1], true), durText(r[0]), fmt(r[2], 3), fmt(r[3], 3), fmt(r[4], 1),
-        fmt(r[2] * r[5] * S.data.bin_s / 3600, 4)].concat(logic ? [S.data.phases[r[6]] || r[6], r[7] ? "●" : "", r[8] ? "●" : ""] : []) })),
-      { left: [0] });
-    return;
-  }
-  if (!S.details) { loadDetails().catch((e) => (el.innerHTML = `<p class="err">${e.message}</p>`)); return; }
-  const d = S.details;
-  if (S.tab === "wakes") {
-    const w = d.wakes;
-    const tot = w.reduce((a, x) => a + x.mah, 0);
-    el.innerHTML = `<p class="muted" style="margin:0 0 6px">${w.length} wakes above ${fmt(d.wake_thresh_ma, 1)} mA (1.5 × floor + 10) in this view, ` +
-      `${fmt(tot, 3)} mAh (${fmt(d.summary.mah ? tot / d.summary.mah * 100 : 0, 0)} % of the charge), mean ${fmt(w.length ? tot / w.length : null, 3)} mAh each. Click a row to zoom to it.</p>` +
-      table(["Start", "t", "Length", "mAh", "Peak mA", "Phases"],
-        w.map((x) => ({ attrs: ` class="click" data-t="${x.t}" data-len="${x.length_s}"`,
-          cells: [x.start ? x.start.replace("T", " ") : "–", durText(x.t), durText(x.length_s), fmt(x.mah, 3), fmt(x.peak_ma, 0), x.phases || ""] })),
-        { left: [0, 5] });
-    el.querySelectorAll("tr[data-t]").forEach((tr) => tr.addEventListener("click", () => {
-      const t = +tr.dataset.t, len = +tr.dataset.len, pad = Math.max(5, len * 0.5);
-      S.view = [+(t - pad).toFixed(1), +(t + len + pad).toFixed(1)];
-      loadSeries();
+    if (!S.runs) return;
+    const rows = [];
+    const ses = S.runs.sessions;
+    for (let i = ses.length - 1; i >= 0; i--) {
+      const s = ses[i];
+      rows.push({ attrs: ` class="ses click" data-t0="${s.start}" data-t1="${s.end}" data-ses="${i}"`,
+        cells: [`Session ${dayText(s.start)} → ${dayText(s.end)} (${s.files.length} files)`, durText(s.span_s), durText(s.logged_s),
+          fmt(s.mah, 1), fmt(s.avg_ma, 2), fmt(s.quiet_ma, 2), fmt(s.floor_ma, 2), fmt(s.peak_ma, 0), fmt(s.days_3000, 1), ""] });
+      for (const r of S.runs.runs.filter((r) => r.session === i).reverse()) {
+        rows.push({ attrs: ` class="click" data-t0="${r.t0}" data-t1="${r.t1}"`,
+          cells: [`&nbsp;&nbsp;${dayText(r.t0)} · ${esc(r.name)}` + (r.live ? ` <span class="badge">live</span>` : ""),
+            durText(r.span_s), durText(r.logged_s), fmt(r.mah, 2), fmt(r.avg_ma, 2), fmt(r.quiet_ma, 2), fmt(r.floor_ma, 2),
+            fmt(r.peak_ma, 0), fmt(r.days_3000, 1), `<a href="/api/raw?name=${encodeURIComponent(r.name)}" title="download the raw CSV">csv</a> <span class="muted">${(r.size / 1048576).toFixed(1)} MB</span>`] });
+      }
+    }
+    const pend = S.runs.pending.length ? `<p class="muted" style="margin:0 0 6px">Indexing ${S.runs.pending.length} file(s)…</p>` : "";
+    el.innerHTML = pend + `<p class="muted" style="margin:0 0 6px">Click a session or file to show it. Files are placed by their last row (the Pi's clock can be stale when a file starts).</p>` +
+      table(["Session / file", "Span", "Logged", "mAh", "Avg mA", "Quiet mA", "Floor mA", "Peak mA", "Days on 3000 mAh", "Raw"], rows);
+    el.querySelectorAll("tr[data-t0]").forEach((tr) => tr.addEventListener("click", (ev) => {
+      if (ev.target.closest("a")) return;
+      if (tr.dataset.ses != null) { S.sessionId = +tr.dataset.ses; $("session").value = tr.dataset.ses; }
+      const a = +tr.dataset.t0, b = +tr.dataset.t1, p = Math.max(30, (b - a) * 0.02);
+      setView(a - p, b + p, tr.dataset.ses != null ? "session" : "custom");
     }));
     return;
   }
-  if (S.tab === "phases") {
-    const p = d.phases;
-    if (!p) { el.innerHTML = `<p class="muted">No phase codes in this file (logged before fw 0.19).</p>`; return; }
-    const pulse = (v) => v == null ? "low the whole time (not wired?)" : `${v} low pulses`;
-    el.innerHTML = table(["Phase", "Time", "mAh", "Share", "Peak mA", "Times entered"],
-      p.rows.map((r) => ({ cells: [r.phase, durText(r.time_s), fmt(r.mah, 3), `${fmt(r.share, 1)} %`, fmt(r.peak_ma, 0), r.times] })),
-      { left: [0] }) + `<p class="muted">Motion INT (D4): ${pulse(p.int_pulses)} · Modem RI (D5): ${pulse(p.ri_pulses)}</p>`;
+  if (!S.tl) return;
+  if (S.tab === "lanes") {
+    const lt = S.tl.lane_totals;
+    let html = `<p class="muted" style="margin:0 0 6px">Time and charge per component in this view. Wi-Fi … Result come from the firmware's phase code, which is one phase at a time, so they never overlap (GNSS searching while LTE is attached shows as whichever phase was set). Awake is from the current: 100 ms bins above 20 mA. Motion INT and Modem RI are the raw pin levels (low = active); RI also reads low whenever the modem is powered off or not driving it, so long RI-low stretches during sleep are not events. A true modem-power lane needs GPIO21 wired to logic D6.</p>` +
+      table(["Component", "Time", "Share of time", "mAh", "Share of charge"],
+        lt.map((r) => ({ cells: [`<i class="sw" style="background:${laneColor(r.key)}"></i>${esc(r.name)}`, durText(r.time_s), `${fmt(r.share_time, 1)} %`,
+          r.mah == null ? "–" : fmt(r.mah, 3), r.share_charge == null ? "–" : `${fmt(r.share_charge, 1)} %`] })));
+    const p = S.tl.phases;
+    if (p) {
+      html += `<h2 style="font-size:13px;margin:14px 0 4px">Phase codes</h2>` +
+        table(["Phase", "Time", "mAh", "Share", "Peak mA", "Times entered"],
+          p.map((r) => ({ cells: [esc(r.phase), durText(r.time_s), fmt(r.mah, 3), `${fmt(r.share, 1)} %`, fmt(r.peak_ma, 0), r.times == null ? "–" : r.times] })));
+      if (!S.tl.level.startsWith("100")) html += `<p class="muted">Times entered: zoom in to under ~${durText(points() * 10)} to count them from the 100 ms rows.</p>`;
+    } else html += `<p class="muted">No phase codes in this view (files logged before fw 0.19).</p>`;
+    el.innerHTML = html;
+    return;
+  }
+  if (S.tab === "wakes") {
+    const [a, b] = S.view;
+    if (b - a > 36 * 3600) { el.innerHTML = `<p class="muted">Zoom in to 36 h or less to list wakes (they come from the 100 ms rows).</p>`; return; }
+    const key = `${a}|${b}|${S.tl.live_end}`;
+    if (S.wakesKey !== key) {
+      S.wakesKey = key; S.wakes = null;
+      el.innerHTML = `<p class="muted">finding wakes…</p>`;
+      api(`/api/wakes?t0=${a}&t1=${b}`).then((j) => { S.wakes = j; if (S.tab === "wakes") renderTable(); })
+        .catch((e) => (el.innerHTML = `<p class="err">${esc(e.message)}</p>`));
+      return;
+    }
+    if (!S.wakes) return;
+    const w = S.wakes.wakes, tot = w.reduce((s, x) => s + x.mah, 0), all = S.tl.summary.mah || 0;
+    el.innerHTML = `<p class="muted" style="margin:0 0 6px">${w.length} wakes above ${S.wakes.awake_ma} mA (merged across dips under 2 s): ${fmt(tot, 3)} mAh, ${fmt(all ? tot / all * 100 : 0, 0)} % of the charge in this view, ${fmt(w.length ? tot / w.length : null, 3)} mAh each on average. Click one to zoom to it.</p>` +
+      table(["Start", "Length", "mAh", "Peak mA", "Phases", "File"],
+        w.map((x) => ({ attrs: ` class="click" data-t="${x.start}" data-len="${x.length_s}"`,
+          cells: [dayText(x.start) + ":" + pad2(new Date(x.start * 1000).getSeconds()), durText(x.length_s), fmt(x.mah, 3), fmt(x.peak_ma, 0), esc(x.phases || ""), esc(x.file)] })),
+        [0, 4, 5]);
+    el.querySelectorAll("tr[data-t]").forEach((tr) => tr.addEventListener("click", () => {
+      const t = +tr.dataset.t, len = +tr.dataset.len, p = Math.max(5, len * 0.5);
+      setView(t - p, t + len + p);
+    }));
+    return;
+  }
+  if (S.tab === "data") {
+    const lanes = laneList(), col = Object.fromEntries(S.tl.lanes.map((l, i) => [l.key, 8 + i]));
+    el.innerHTML = `<p class="muted" style="margin:0 0 6px">One row per point on the chart (${durText(S.tl.bucket_s)} each, ${S.tl.level}). Components: share of the point's time.</p>` + table(
+      ["Time", "Mean mA", "Min mA", "Peak mA", "mAh"].concat(lanes.map((l) => esc(l.name))),
+      S.tl.rows.map((r) => ({ cells: [dayText(r[0]) + (S.tl.bucket_s < 60 ? ":" + pad2(new Date(r[0] * 1000).getSeconds()) : ""),
+        fmt(r[2], 3), fmt(r[3], 3), fmt(r[4], 1), fmt(r[2] * r[5] * 0.1 / 3600, 4)]
+        .concat(lanes.map((l) => { const f = r[col[l.key]]; return f ? `${Math.round(f * 100)} %` : ""; })) })));
   }
 }
 
@@ -555,29 +615,43 @@ $("tabs").addEventListener("click", (ev) => {
 });
 
 // ---------- controls ----------
-function selectRun(name) {
-  S.name = name; S.view = null; S.data = null; S.details = null;
-  $("run").value = name;
-  if (S.tab === "runs") renderTable();
-  loadSeries();
-}
-$("run").addEventListener("change", (e) => selectRun(e.target.value));
-$("reset").addEventListener("click", () => { S.view = null; loadSeries(); });
+$("session").addEventListener("change", (e) => {
+  if (e.target.value === "custom") return;
+  S.sessionId = +e.target.value;
+  const s = S.runs.sessions[S.sessionId];
+  setView(s.start, s.end, "session");
+});
+$("presets").addEventListener("click", (ev) => {
+  const b = ev.target.closest("button[data-h]");
+  if (!b || !S.tl) return;
+  const h = +b.dataset.h, [lo, hi] = S.tl.range;
+  if (!h) return setView(lo, hi, "all");
+  const end = S.tl.live_end || Math.min(hi, S.view[1]);
+  setView(Math.max(lo, end - h * 3600), end, "recent");
+});
 $("logy").addEventListener("change", renderCharts);
 let rz; addEventListener("resize", () => { clearTimeout(rz); rz = setTimeout(renderCharts, 100); });
 matchMedia("(prefers-color-scheme: dark)").addEventListener("change", render);
 
-// Follow a growing file: refresh the whole-run view every 10 s, the runs table every 30 s.
+// Follow a growing file: when the view reaches the live end, keep it there.
 let tick = 0;
 setInterval(async () => {
   tick++;
   try {
     if (tick % 3 === 0) await loadRuns();
-    if ($("follow").checked && curRun().live && !S.view && !S.drag) await loadSeries();
-  } catch (e) { $("status").innerHTML = `<span class="err">${e.message}</span>`; }
+    const tl = S.tl;
+    if (!$("follow").checked || !tl || !tl.live_end || S.drag || S.busy) return;
+    if (S.view[1] >= tl.live_end - Math.max(60, tl.bucket_s * 2)) {
+      const now = Date.now() / 1000, d = Math.max(0, now - tl.live_end);
+      // Session/all views grow; fixed-length views slide.
+      if (S.mode === "session" || S.mode === "all") S.view = [S.view[0], now];
+      else S.view = [S.view[0] + d, S.view[1] + d];
+      await loadTimeline();
+    }
+  } catch (e) { $("status").innerHTML = `<span class="err">${esc(e.message)}</span>`; }
 }, 10000);
 
-loadRuns().then(loadSeries).catch((e) => ($("status").innerHTML = `<span class="err">${e.message}</span>`));
+loadRuns().then(loadTimeline).catch((e) => ($("status").innerHTML = `<span class="err">${esc(e.message)}</span>`));
 </script>
 </body>
 </html>

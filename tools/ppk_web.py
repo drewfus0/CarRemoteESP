@@ -6,10 +6,13 @@ Standard library only, so the Pi needs nothing installed.
   python3 ppk_web.py                           # http://<host>:8080, reads ./ppk_runs
   python3 ppk_web.py --port 8080 --runs ~/ppk/ppk_runs
   PPK_WEB_PASSWORD=secret python3 ppk_web.py   # ask for a password (any user name)
+  python3 ppk_web.py --list                    # print each file's place on the timeline
 
-The newest CSV can still be growing: it is re-read from where it left off on each request, so
-the page follows a live run. Big runs (35 h = 1.3 M rows) are reduced on the server to about
-one point per screen pixel; zooming in fetches finer data.
+All files are shown on one timeline. Each file is placed by its last row: the Pi has no RTC,
+so a file can start on a stale clock, but by the end the clock has synced. Its elapsed time
+column (t_s) then gives every earlier row. A small per-minute index of each file is kept in
+<runs>/.ppk_web_index/, so days of logging load quickly; short windows use the 100 ms rows.
+The newest CSV can still be growing: it is read on from where it left off.
 """
 import argparse
 import base64
@@ -33,11 +36,31 @@ from urllib.parse import parse_qs, urlparse
 BIN_S = 0.1
 PHASES = ["Off", "Boot", "Wifi", "Lte", "Gnss", "Send", "Ota", "Live", "Ok", "OkCell", "Queued",
           "Fail", "LowBatt"]
+AWAKE_MA = 20.0          # a 100 ms bin above this counts as awake (sleep floor is ~8 mA)
+# Component lanes. Codes come from the logic port phase (docs/ppk2_phase_codes.csv); the phase is
+# one code at a time, so lanes from it never overlap. "awake" is from the current itself.
+LANES = [
+    {"key": "awake", "name": f"Awake (>{AWAKE_MA:.0f} mA)"},
+    {"key": "wifi", "name": "Wi-Fi", "codes": [2]},
+    {"key": "lte", "name": "LTE attach", "codes": [3]},
+    {"key": "gnss", "name": "GNSS", "codes": [4]},
+    {"key": "send", "name": "Send", "codes": [5]},
+    {"key": "ota", "name": "OTA / Live", "codes": [6, 7]},
+    {"key": "result", "name": "Result", "codes": [8, 9, 10, 11, 12]},
+    {"key": "motion", "name": "Motion INT low"},
+    {"key": "ri", "name": "Modem RI low"},   # also low while the modem is off
+]
+RAW_MAX_BUCKET_S = 10    # windows needing coarser points than this use the per-minute index
+SESSION_GAP_S = 24 * 3600  # files further apart than this start a new session (power cuts in a run are shorter)
+WAKES_MAX_S = 36 * 3600
+LIVE_S = 30              # a file written within this many seconds is live
+INDEX_WRITE_S = 600      # the live file's index is saved at most this often (SD card wear)
+CACHE_RUNS = 2           # parsed runs kept in memory besides the live one (35 h is ~25 MB)
+SCAN_S = 60
 HERE = os.path.dirname(os.path.abspath(__file__))
 NAME_RE = re.compile(r"^[\w.-]+\.csv$")
 STAMP_RE = re.compile(r"^(\d{8})-(\d{6})-?(.*)\.csv$")
-CACHE_RUNS = 2           # parsed runs kept in memory (a 35 h run is ~35 MB; the Pi 3B+ has 1 GB)
-SCAN_S = 60              # background summary refresh
+INDEX_VERSION = 2
 
 
 def phase_name(code):
@@ -45,16 +68,26 @@ def phase_name(code):
 
 
 def wall_secs(s):
-    """'HH:MM:SS.f' -> seconds of the day."""
+    """'HH:MM:SS.f' or 'YYYY-MM-DDTHH:MM:SS.f' -> seconds of the day."""
     try:
-        h, m, sec = s.split(":")
+        h, m, sec = s[-10:].split(":") if "T" in s else s.split(":")
         return int(h) * 3600 + int(m) * 60 + float(sec)
     except ValueError:
         return float("nan")
 
 
+def local_epoch(day, secs):
+    return (dt.datetime.combine(day, dt.time()) + dt.timedelta(seconds=secs)).timestamp()
+
+
+def new_minute(k):
+    # [k, bins, sum mA, min mA, max mA, awake bins, awake sum, int-low bins, ri-low bins,
+    #  {phase code: [bins, sum mA, max mA]}]
+    return [k, 0, 0.0, math.inf, 0.0, 0, 0.0, 0, 0, {}]
+
+
 class Run:
-    """One CSV in memory as flat arrays, read incrementally as the logger appends to it."""
+    """One CSV in memory as flat arrays plus per-minute totals, read on as the logger appends."""
 
     def __init__(self, path):
         self.path = path
@@ -69,14 +102,15 @@ class Run:
         self.cols = None
         self.has_logic = False
         self.t = array("d")
-        self.wall = array("d")       # seconds since midnight of the file's date, rolls past 86400
         self.mean = array("f")
         self.mx = array("f")
         self.phase = array("b")
         self.int_low = array("b")
         self.ri_low = array("b")
+        self.minutes = []
+        self.last_wall = ""
         self._day = 0.0
-        self._last_wall = None
+        self._last_tod = None
 
     def refresh(self):
         with self.lock:
@@ -103,8 +137,11 @@ class Run:
             self.cols = head.strip().split(",")
             self.has_logic = "phase" in self.cols
         has_logic = self.has_logic
-        t, wall, mean, mx = self.t.append, self.wall.append, self.mean.append, self.mx.append
+        t, mean, mx = self.t.append, self.mean.append, self.mx.append
         ph, il, rl = self.phase.append, self.int_low.append, self.ri_low.append
+        minutes = self.minutes
+        rec = minutes[-1] if minutes else None
+        last_wall = None
         for line in it:
             p = line.split(",")
             if len(p) < 4:
@@ -113,249 +150,555 @@ class Run:
                 tv, mv, xv = float(p[0]), float(p[2]), float(p[3])
             except ValueError:
                 continue
-            w = wall_secs(p[1])
-            if math.isnan(w):
-                w = self._last_wall if self._last_wall is not None else 0.0
-            if self._last_wall is not None and w < self._last_wall - 43200:
-                self._day += 86400                # passed midnight
-            self._last_wall = w
-            t(tv); wall(w + self._day); mean(mv); mx(xv)
-            if has_logic and len(p) >= 8:
+            last_wall = p[1]
+            t(tv); mean(mv); mx(xv)
+            k = int(tv // 60)
+            if rec is None or rec[0] != k:
+                rec = new_minute(k)
+                minutes.append(rec)
+            rec[1] += 1
+            rec[2] += mv
+            if mv < rec[3]:
+                rec[3] = mv
+            if xv > rec[4]:
+                rec[4] = xv
+            if mv > AWAKE_MA:
+                rec[5] += 1
+                rec[6] += mv
+            if has_logic:
                 try:
-                    ph(int(p[4])); il(int(p[6])); rl(int(p[7]))
-                except ValueError:
-                    ph(0); il(0); rl(0)
-            elif has_logic:
-                ph(0); il(0); rl(0)
+                    c, i_, r_ = int(p[4]), int(p[6]), int(p[7])
+                except (ValueError, IndexError):
+                    c, i_, r_ = 0, 0, 0
+                ph(c); il(i_); rl(r_)
+                rec[7] += i_
+                rec[8] += r_
+                e = rec[9].get(c)
+                if e is None:
+                    e = rec[9][c] = [0, 0.0, 0.0]
+                e[0] += 1
+                e[1] += mv
+                if xv > e[2]:
+                    e[2] = xv
+        if last_wall is not None:
+            # Day rollovers, for old files (time of day only) that can't be dated another way.
+            tod = wall_secs(last_wall)
+            if self._last_tod is not None and tod < self._last_tod - 43200:
+                self._day += 86400
+            if not math.isnan(tod):
+                self._last_tod = tod
+            self.last_wall = last_wall
+
+    def end_epoch(self):
+        """When the last row was logged, as a Unix time."""
+        w = self.last_wall
+        if "T" in w:                              # ppk_log.py since 2026-12-13: full date
+            try:
+                return dt.datetime.fromisoformat(w).timestamp()
+            except ValueError:
+                pass
+        tod = wall_secs(w)
+        if math.isnan(tod):
+            return self.mtime
+        # The file's mtime is when its last row was written (on the Pi; copies keep it with
+        # scp -p). If the times of day agree, mtime gives the date.
+        md = dt.date.fromtimestamp(self.mtime)
+        for d in (md, md - dt.timedelta(days=1)):
+            e = local_epoch(d, tod)
+            if abs(e - self.mtime) < 300:
+                return e
+        return local_epoch(self.date or md, self._day + tod)
+
+    def anchor(self):
+        """Unix time of t_s = 0: Unix time of a row = anchor + t_s."""
+        return self.end_epoch() - self.t[-1] if self.t else None
 
     def index_range(self, t0, t1):
         n = len(self.t)
-        i0 = 0 if t0 is None else bisect.bisect_left(self.t, t0)
-        i1 = n if t1 is None else bisect.bisect_right(self.t, t1)
+        i0 = bisect.bisect_left(self.t, t0)
+        i1 = bisect.bisect_right(self.t, t1)
         return max(0, min(i0, n)), max(0, min(i1, n))
 
-    def wall_iso(self, w):
-        if self.date is None or math.isnan(w):
-            return None
-        base = dt.datetime.combine(self.date, dt.time())
-        return (base + dt.timedelta(seconds=w)).isoformat(timespec="seconds")
+    def index_entry(self):
+        a = self.anchor()
+        return {"v": INDEX_VERSION, "name": self.name, "label": self.label, "size": self.size,
+                "mtime": self.mtime, "has_logic": self.has_logic, "anchor": a,
+                "t_first": self.t[0] if self.t else None, "t_last": self.t[-1] if self.t else None,
+                "minutes": self.minutes}
 
-    def summary(self, i0=0, i1=None):
-        i1 = len(self.t) if i1 is None else i1
-        n = i1 - i0
-        out = {"name": self.name, "label": self.label, "rows": n, "size": self.size,
-               "mtime": self.mtime, "has_logic": self.has_logic}
-        if n <= 0:
+
+# ---------- aggregation (shared by the per-minute index and 100 ms rows) ----------
+
+class Acc:
+    """Totals for a window: charge, quiet/awake split, lanes and phases."""
+
+    def __init__(self):
+        self.n = 0
+        self.sum = 0.0
+        self.mx = 0.0
+        self.awake_n = 0
+        self.awake_sum = 0.0
+        self.int_n = 0
+        self.ri_n = 0
+        self.codes = {}
+        self.mins = []           # per-minute minimum (for the floor estimate)
+        self.floor_exact = None
+        self.entries = None      # phase entries (100 ms rows only)
+
+    def add_minute(self, r):
+        self.n += r[1]
+        self.sum += r[2]
+        self.mx = max(self.mx, r[4])
+        self.awake_n += r[5]
+        self.awake_sum += r[6]
+        self.int_n += r[7]
+        self.ri_n += r[8]
+        if r[1] >= 300:          # only well-filled minutes for the floor
+            self.mins.append(r[3])
+        for c, e in r[9].items():
+            c = int(c)
+            s = self.codes.get(c)
+            if s is None:
+                s = self.codes[c] = [0, 0.0, 0.0]
+            s[0] += e[0]
+            s[1] += e[1]
+            s[2] = max(s[2], e[2])
+
+    def summary(self, t0, t1):
+        n = self.n
+        out = {"t0": t0, "t1": t1, "span_s": t1 - t0, "logged_s": n * BIN_S}
+        if not n:
             return out
-        means = self.mean[i0:i1]
-        total = sum(means)
-        srt = sorted(means)
-        floor = srt[n // 10]
-        thresh = floor * 1.5 + 10
-        quiet = [m for m in means if m <= thresh]
+        floor = self.floor_exact
+        if floor is None and self.mins:
+            srt = sorted(self.mins)
+            floor = srt[len(srt) // 2]
+        quiet_n = n - self.awake_n
         out.update({
-            "t0": self.t[i0], "t1": self.t[i1 - 1],
-            "start": self.wall_iso(self.wall[i0]), "end": self.wall_iso(self.wall[i1 - 1]),
-            "duration_s": n * BIN_S,
-            "mah": total * BIN_S / 3600,
-            "avg_ma": total / n,
-            "median_ma": srt[n // 2],
+            "mah": self.sum * BIN_S / 3600,
+            "avg_ma": self.sum / n,
+            "quiet_ma": (self.sum - self.awake_sum) / quiet_n if quiet_n else None,
+            "awake_share": self.awake_n / n * 100,
             "floor_ma": floor,
-            "quiet_ma": sum(quiet) / len(quiet) if quiet else None,
-            "wake_thresh_ma": thresh,
-            "peak_ma": max(self.mx[i0:i1]),
+            "peak_ma": self.mx,
         })
         out["days_3000"] = 3000 / out["avg_ma"] / 24 if out["avg_ma"] > 0 else None
         return out
 
-    def series(self, i0, i1, points):
-        """About `points` buckets: first t and wall, mean of means, min of means, max of max,
-        the phase held longest, and whether INT / RI went low."""
-        n = i1 - i0
-        step = max(1, math.ceil(n / max(points, 1)))
+    def lanes(self, has_logic):
+        total = self.sum or 1
         rows = []
-        for a in range(i0, i1, step):
-            b = min(a + step, i1)
-            sl = self.mean[a:b]
-            row = [round(self.t[a], 1), round(self.wall[a], 1), round(sum(sl) / len(sl), 3),
-                   round(min(sl), 3), round(max(self.mx[a:b]), 1), b - a]
-            if self.has_logic:
-                ps = self.phase[a:b]
-                row.append(max(set(ps), key=ps.count))
-                row.append(int(1 in self.int_low[a:b]))
-                row.append(int(1 in self.ri_low[a:b]))
-            rows.append(row)
-        return step, rows
+        for ln in LANES:
+            if ln["key"] == "awake":
+                n, s = self.awake_n, self.awake_sum
+            elif ln["key"] in ("motion", "ri"):
+                if not has_logic:
+                    continue
+                n, s = (self.int_n if ln["key"] == "motion" else self.ri_n), None
+            else:
+                if not has_logic:
+                    continue
+                n = sum(self.codes.get(c, [0])[0] for c in ln["codes"])
+                s = sum(self.codes.get(c, [0, 0.0])[1] for c in ln["codes"])
+            rows.append({"key": ln["key"], "name": ln["name"], "time_s": n * BIN_S,
+                         "share_time": n / self.n * 100 if self.n else 0,
+                         "mah": None if s is None else s * BIN_S / 3600,
+                         "share_charge": None if s is None else s / total * 100})
+        return rows
 
-    def wakes(self, i0, i1, thresh):
-        out, cur, gap = [], None, 0.0
-        t, mean, mx = self.t, self.mean, self.mx
-        for i in range(i0, i1):
-            m = mean[i]
-            if m > thresh:
-                if cur is None:
-                    cur = [i, i, 0.0, 0.0]
-                cur[1] = i
-                cur[2] += m
-                cur[3] = max(cur[3], mx[i])
-                gap = 0.0
-            elif cur is not None:
-                gap += BIN_S
-                cur[2] += m
-                if gap >= 2:
-                    out.append(cur)
-                    cur, gap = None, 0.0
-        if cur is not None:
-            out.append(cur)
-        res = []
-        for a, b, s, peak in out:
-            res.append({"t": t[a], "start": self.wall_iso(self.wall[a]),
-                        "length_s": (b - a + 1) * BIN_S, "mah": s * BIN_S / 3600,
-                        "peak_ma": peak,
-                        "phases": self._phases_in(a, b + 1) if self.has_logic else None})
-        return res
-
-    def _phases_in(self, a, b):
-        seen = []
-        for p in set(self.phase[a:b]):
-            if p:
-                seen.append(phase_name(p))
-        return ", ".join(sorted(seen))
-
-    def phases(self, i0, i1):
-        if not self.has_logic:
+    def phases(self):
+        if not self.codes:
             return None
-        per = {}
-        prev = None
-        ph, mean, mx = self.phase, self.mean, self.mx
-        for i in range(i0, i1):
-            p = ph[i]
-            s = per.get(p)
-            if s is None:
-                s = per[p] = [0, 0.0, 0.0, 0]
-            s[0] += 1
-            s[1] += mean[i]
-            if mx[i] > s[2]:
-                s[2] = mx[i]
-            if p != prev:
-                s[3] += 1
-                prev = p
-        total = sum(s[1] for s in per.values()) or 1
-        rows = [{"phase": phase_name(p), "code": p, "time_s": s[0] * BIN_S,
+        total = self.sum or 1
+        rows = [{"phase": phase_name(c), "code": c, "time_s": s[0] * BIN_S,
                  "mah": s[1] * BIN_S / 3600, "share": s[1] / total * 100, "peak_ma": s[2],
-                 "times": s[3]} for p, s in per.items()]
+                 "times": (self.entries or {}).get(c)} for c, s in self.codes.items()]
         rows.sort(key=lambda r: -r["mah"])
-        edges = {}
-        for key, arr in (("int_pulses", self.int_low), ("ri_pulses", self.ri_low)):
-            sl = arr[i0:i1]
-            edges[key] = None if (len(sl) and all(sl)) else sum(
-                1 for x, y in zip(sl, sl[1:]) if y and not x)
-        return {"rows": rows, **edges}
+        return rows
+
+
+def lane_fracs_codes(n, codes, awake_n, int_n, ri_n):
+    """Fraction of a bucket's time in each lane."""
+    out = []
+    for ln in LANES:
+        k = ln["key"]
+        if k == "awake":
+            v = awake_n
+        elif k == "motion":
+            v = int_n
+        elif k == "ri":
+            v = ri_n
+        else:
+            v = sum(codes.get(c, (0,))[0] for c in ln["codes"])
+        out.append(round(v / n, 3) if n else 0)
+    return out
 
 
 class Store:
     def __init__(self, runs_dir):
         self.dir = runs_dir
+        self.idx_dir = os.path.join(runs_dir, ".ppk_web_index")
+        os.makedirs(self.idx_dir, exist_ok=True)
+        old = os.path.join(runs_dir, ".ppk_web_summaries.json")   # earlier version's cache
+        if os.path.exists(old):
+            try:
+                os.remove(old)
+            except OSError:
+                pass
         self.runs = OrderedDict()
+        self.live = None
         self.lock = threading.Lock()
-        self.cache_path = os.path.join(runs_dir, ".ppk_web_summaries.json")
-        self.summaries = {}
-        try:
-            with open(self.cache_path) as fh:
-                self.summaries = json.load(fh)
-        except (OSError, ValueError):
-            pass
+        self.index = {}
+        self.written = {}
+        for fn in os.listdir(self.idx_dir):
+            if fn.endswith(".json"):
+                try:
+                    with open(os.path.join(self.idx_dir, fn)) as fh:
+                        e = json.load(fh)
+                    if e.get("v") == INDEX_VERSION:
+                        for r in e["minutes"]:
+                            r[9] = {int(c): v for c, v in r[9].items()}
+                        self.index[e["name"]] = e
+                except (OSError, ValueError, KeyError):
+                    pass
 
     def names(self):
         try:
-            names = [n for n in os.listdir(self.dir) if NAME_RE.match(n)]
+            return sorted(n for n in os.listdir(self.dir) if NAME_RE.match(n))
         except OSError:
             return []
-        return sorted(names, reverse=True)
 
-    def get(self, name):
-        if not NAME_RE.match(name or "") or name not in self.names():
-            return None
-        with self.lock:
-            run = self.runs.pop(name, None)
-            if run is None:
-                run = Run(os.path.join(self.dir, name))
-            self.runs[name] = run
-            while len(self.runs) > CACHE_RUNS:
-                self.runs.popitem(last=False)
-        return run.refresh()
-
-    def list(self):
-        out = []
-        newest = None
-        for name in self.names():
-            path = os.path.join(self.dir, name)
+    def newest(self):
+        best = None
+        for n in self.names():
             try:
-                st = os.stat(path)
+                m = os.path.getmtime(os.path.join(self.dir, n))
             except OSError:
                 continue
-            if newest is None or st.st_mtime > newest[1]:
-                newest = (name, st.st_mtime)
-            s = self.summaries.get(name)
-            fresh = s and s.get("size") == st.st_size and s.get("mtime") == st.st_mtime
-            with self.lock:
-                loaded = self.runs.get(name)
-            if loaded is not None and loaded.size == st.st_size:
-                s, fresh = loaded.summary(), True
-            out.append(s if s else {"name": name, "size": st.st_size, "mtime": st.st_mtime})
-            out[-1]["pending"] = not fresh
-        now = time.time()
-        for s in out:
-            s["live"] = bool(newest and s["name"] == newest[0] and now - newest[1] < 30)
-        return out
+            if best is None or m > best[1]:
+                best = (n, m)
+        return best
 
-    def scan(self):
-        """Fill in summaries for files that are new or have grown (in the background)."""
-        changed = False
+    def get(self, name):
+        if not NAME_RE.match(name or "") or not os.path.exists(os.path.join(self.dir, name)):
+            return None
+        with self.lock:
+            if self.live is not None and self.live.name == name:
+                run = self.live
+            else:
+                run = self.runs.pop(name, None) or Run(os.path.join(self.dir, name))
+                self.runs[name] = run
+                while len(self.runs) > CACHE_RUNS:
+                    self.runs.popitem(last=False)
+        return run.refresh()
+
+    def _write_index(self, e):
+        try:
+            path = os.path.join(self.idx_dir, e["name"] + ".json")
+            tmp = path + ".tmp"
+            with open(tmp, "w") as fh:
+                json.dump(e, fh, separators=(",", ":"))
+            os.replace(tmp, path)
+            self.written[e["name"]] = time.time()
+        except OSError:
+            pass
+
+    scan_lock = threading.RLock()   # guards the index and the live run (requests hold it)
+    live_name = None
+
+    def update_live(self, force_write=False):
+        """Find the live (growing) file and read on. Cheap; called by every request."""
+        with self.scan_lock:
+            newest = self.newest()
+            live_name = newest[0] if newest and time.time() - newest[1] < LIVE_S else None
+            self.live_name = live_name
+            if not live_name:
+                self.live = None
+                return
+            if self.live is None or self.live.name != live_name:
+                with self.lock:
+                    self.live = self.runs.pop(live_name, None) or Run(os.path.join(self.dir, live_name))
+            run = self.live.refresh()
+            e = self.index.get(live_name)
+            if run.t and (e is None or e["size"] != run.size):
+                e = self.index[live_name] = run.index_entry()
+                if force_write or time.time() - self.written.get(live_name, 0) > INDEX_WRITE_S:
+                    self._write_index(e)
+
+    def update(self, force_write=False):
+        """Bring the index up to date with the files (new, grown, removed). Big files are
+        parsed outside the lock, so pages keep loading while the Pi indexes them."""
+        self.update_live(force_write)
         names = self.names()
-        def mtime(n):
-            try:
-                return os.path.getmtime(os.path.join(self.dir, n))
-            except OSError:
-                return 0
-        newest = max(names, key=mtime, default=None)
         for name in names:
             path = os.path.join(self.dir, name)
             try:
                 st = os.stat(path)
             except OSError:
                 continue
-            s = self.summaries.get(name)
-            if s and s.get("size") == st.st_size and s.get("mtime") == st.st_mtime:
+            e = self.index.get(name)
+            if name == self.live_name or (e and e["size"] == st.st_size and e["mtime"] == st.st_mtime):
                 continue
-            if name == newest:
-                run = self.get(name)      # kept in the cache: a growing file is read on from its end
-            else:
+            run = Run(path).refresh()
+            if not run.t:
+                continue
+            e = run.index_entry()
+            self._write_index(e)
+            with self.scan_lock:
+                self.index[name] = e
                 with self.lock:
-                    run = self.runs.get(name)
-                run = (run or Run(path)).refresh()
-            self.summaries[name] = run.summary()
-            changed = True
-        for name in list(self.summaries):
-            if not os.path.exists(os.path.join(self.dir, name)):
-                del self.summaries[name]
-                changed = True
-        if changed:
-            try:
-                tmp = self.cache_path + ".tmp"
-                with open(tmp, "w") as fh:
-                    json.dump(self.summaries, fh)
-                os.replace(tmp, self.cache_path)
-            except OSError:
-                pass
+                    self.runs.pop(name, None)   # cached copy is out of date
+        with self.scan_lock:
+            for name in list(self.index):
+                if name not in names:
+                    del self.index[name]
+                    try:
+                        os.remove(os.path.join(self.idx_dir, name + ".json"))
+                    except OSError:
+                        pass
 
     def scan_forever(self):
         while True:
             try:
-                self.scan()
-            except Exception as e:      # keep the viewer up whatever one file does
-                print(f"scan: {e}", flush=True)
+                self.update()
+            except Exception as ex:      # keep the viewer up whatever one file does
+                print(f"scan: {ex}", flush=True)
             time.sleep(SCAN_S)
+
+    def files(self):
+        """Index entries in time order, each with start and end Unix times."""
+        out = []
+        for e in self.index.values():
+            if e["anchor"] is None:
+                continue
+            out.append(dict(e, start=e["anchor"] + e["t_first"] - BIN_S, end=e["anchor"] + e["t_last"]))
+        out.sort(key=lambda e: e["start"])
+        return out
+
+    def sessions(self, files):
+        ses = []
+        for f in files:
+            if ses and f["start"] - ses[-1]["end"] < SESSION_GAP_S:
+                s = ses[-1]
+                s["end"] = max(s["end"], f["end"])
+                s["files"].append(f["name"])
+            else:
+                ses.append({"start": f["start"], "end": f["end"], "files": [f["name"]]})
+        return ses
+
+    # ---------- timeline ----------
+    def timeline(self, t0, t1, points):
+        with self.scan_lock:
+            self.update_live()
+            return self._timeline(t0, t1, points)
+
+    def _timeline(self, t0, t1, points):
+        files = self.files()
+        if not files:
+            return {"rows": [], "files": [], "sessions": []}
+        first, last = files[0]["start"], max(f["end"] for f in files)
+        if t0 is None or t1 is None or t1 <= t0:
+            t0, t1 = self.sessions(files)[-1]["start"], last
+        span = t1 - t0
+        bucket = span / max(points, 1)
+        over = [f for f in files if f["end"] >= t0 and f["start"] <= t1]
+        acc = Acc()
+        rows = []
+        raw = bucket <= RAW_MAX_BUCKET_S
+        if raw:
+            step = max(1, math.ceil(bucket / BIN_S))
+            floors = []
+            entries = {}
+            for fi, f in enumerate(over):
+                run = self.get(f["name"])
+                if run is None:
+                    continue
+                a = run.anchor()
+                i0, i1 = run.index_range(t0 - a, t1 - a)
+                self._raw_rows(run, a, i0, i1, step, fi, rows, acc, entries)
+                if i1 > i0:
+                    srt = sorted(run.mean[i0:i1])
+                    floors.append((srt[len(srt) // 10], i1 - i0))
+            if floors:
+                acc.floor_exact = min(floors, key=lambda x: -x[1])[0]
+            acc.entries = entries
+            bucket_s = step * BIN_S
+        else:
+            per = max(1, math.ceil(bucket / 60))
+            for fi, f in enumerate(over):
+                a = f["anchor"]
+                k0, k1 = math.floor((t0 - a) / 60), math.ceil((t1 - a) / 60)
+                group = None
+                for r in f["minutes"]:
+                    if r[0] < k0 or r[0] > k1:
+                        continue
+                    acc.add_minute(r)
+                    g = int((a + r[0] * 60) // (per * 60))
+                    if group is None or group[0] != g:
+                        if group is not None:
+                            rows.append(self._minute_row(group, a, fi))
+                        group = [g, []]
+                    group[1].append(r)
+                if group is not None:
+                    rows.append(self._minute_row(group, a, fi))
+            bucket_s = per * 60
+        live = next((f for f in files if f["name"] == self.live_name), None)
+        has_logic = any(f["has_logic"] for f in over)
+        return {
+            "view": [t0, t1], "range": [first, last], "bucket_s": bucket_s,
+            "level": "100 ms rows" if raw else "per-minute index",
+            "live_end": live["end"] if live else None,
+            "lanes": [{"key": l["key"], "name": l["name"]} for l in LANES],
+            "phases_names": PHASES, "has_logic": has_logic,
+            "cols": ["epoch", "dur_s", "mean_mA", "min_mA", "max_mA", "bins", "phase", "file"]
+                    + [l["key"] for l in LANES],
+            "files": [{"name": f["name"], "start": f["start"], "end": f["end"],
+                       "has_logic": f["has_logic"]} for f in over],
+            "rows": rows,
+            "summary": acc.summary(t0, t1),
+            "lane_totals": acc.lanes(has_logic),
+            "phases": acc.phases(),
+        }
+
+    @staticmethod
+    def _minute_row(group, a, fi):
+        rs = group[1]
+        n = sum(r[1] for r in rs)
+        s = sum(r[2] for r in rs)
+        codes = {}
+        for r in rs:
+            for c, e in r[9].items():
+                codes.setdefault(c, [0])
+                codes[c][0] += e[0]
+        dom = max(codes, key=lambda c: codes[c][0]) if codes else 0
+        start = a + rs[0][0] * 60
+        dur = (rs[-1][0] - rs[0][0] + 1) * 60
+        return [round(start, 1), dur, round(s / n, 3) if n else 0, round(min(r[3] for r in rs), 3),
+                round(max(r[4] for r in rs), 1), n, dom, fi] + lane_fracs_codes(
+            n, codes, sum(r[5] for r in rs), sum(r[7] for r in rs), sum(r[8] for r in rs))
+
+    @staticmethod
+    def _raw_rows(run, a, i0, i1, step, fi, rows, acc, entries):
+        t, mean, mx = run.t, run.mean, run.mx
+        logic = run.has_logic
+        prev = None
+        # Totals over the exact window.
+        for i in range(i0, i1):
+            m = mean[i]
+            acc.n += 1
+            acc.sum += m
+            if mx[i] > acc.mx:
+                acc.mx = mx[i]
+            if m > AWAKE_MA:
+                acc.awake_n += 1
+                acc.awake_sum += m
+            if logic:
+                c = run.phase[i]
+                s = acc.codes.get(c)
+                if s is None:
+                    s = acc.codes[c] = [0, 0.0, 0.0]
+                s[0] += 1
+                s[1] += m
+                if mx[i] > s[2]:
+                    s[2] = mx[i]
+                if c != prev:
+                    entries[c] = entries.get(c, 0) + 1
+                    prev = c
+                acc.int_n += run.int_low[i]
+                acc.ri_n += run.ri_low[i]
+        # Points, aligned to whole steps of the file so they don't jitter as the window moves.
+        start = i0 - (i0 % step)
+        for b0 in range(start, i1, step):
+            lo, hi = max(b0, i0), min(b0 + step, i1)
+            sl = mean[lo:hi]
+            n = len(sl)
+            if not n:
+                continue
+            awake = sum(1 for m in sl if m > AWAKE_MA) if step > 1 else int(sl[0] > AWAKE_MA)
+            if logic:
+                ps = run.phase[lo:hi]
+                codes = {c: (ps.count(c),) for c in set(ps)}
+                dom = max(codes, key=lambda c: codes[c][0])
+                il, rl = sum(run.int_low[lo:hi]), sum(run.ri_low[lo:hi])
+            else:
+                codes, dom, il, rl = {}, 0, 0, 0
+            rows.append([round(a + t[lo] - BIN_S, 2), round(n * BIN_S, 1), round(sum(sl) / n, 3),
+                         round(min(sl), 3), round(max(mx[lo:hi]), 1), n, dom, fi]
+                        + lane_fracs_codes(n, codes, awake, il, rl))
+
+    def wakes(self, t0, t1):
+        with self.scan_lock:
+            return self._wakes(t0, t1)
+
+    def _wakes(self, t0, t1):
+        out = []
+        for f in self.files():
+            if f["end"] < t0 or f["start"] > t1:
+                continue
+            run = self.get(f["name"])
+            a = run.anchor()
+            i0, i1 = run.index_range(t0 - a, t1 - a)
+            out += wakes_in(run, a, i0, i1)
+        return out
+
+    def runs_list(self):
+        with self.scan_lock:
+            self.update_live()
+            return self._runs_list()
+
+    def _runs_list(self):
+        files = self.files()
+        ses = self.sessions(files)
+        sid = {n: i for i, s in enumerate(ses) for n in s["files"]}
+        rows = []
+        for f in files:
+            acc = Acc()
+            for r in f["minutes"]:
+                acc.add_minute(r)
+            rows.append(dict(acc.summary(f["start"], f["end"]), name=f["name"], label=f["label"],
+                             size=f["size"], session=sid[f["name"]], has_logic=f["has_logic"],
+                             live=f["name"] == self.live_name))
+        for i, s in enumerate(ses):
+            acc = Acc()
+            for f in files:
+                if sid[f["name"]] == i:
+                    for r in f["minutes"]:
+                        acc.add_minute(r)
+            s.update(acc.summary(s["start"], s["end"]), id=i)
+        pending = [n for n in self.names() if n not in self.index]
+        return {"runs": rows, "sessions": ses, "pending": pending, "now": time.time(),
+                "live": self.live_name}
+
+
+def wakes_in(run, a, i0, i1):
+    """Runs of bins above AWAKE_MA, merged across gaps under 2 s."""
+    out, cur, gap = [], None, 0.0
+    t, mean, mx = run.t, run.mean, run.mx
+    for i in range(i0, i1):
+        m = mean[i]
+        if m > AWAKE_MA:
+            if cur is None:
+                cur = [i, i, 0.0, 0.0]
+            cur[1] = i
+            cur[2] += m
+            cur[3] = max(cur[3], mx[i])
+            gap = 0.0
+        elif cur is not None:
+            gap += BIN_S
+            cur[2] += m
+            if gap >= 2:
+                out.append(cur)
+                cur, gap = None, 0.0
+    if cur is not None:
+        out.append(cur)
+    res = []
+    for b0, b1, s, peak in out:
+        ph = None
+        if run.has_logic:
+            ph = ", ".join(sorted(phase_name(p) for p in set(run.phase[b0:b1 + 1]) if p))
+        res.append({"start": a + t[b0] - BIN_S, "file": run.name, "length_s": (b1 - b0 + 1) * BIN_S,
+                    "mah": s * BIN_S / 3600, "peak_ma": peak, "phases": ph})
+    return res
 
 
 def make_handler(store, password, page_path):
@@ -395,29 +738,14 @@ def make_handler(store, password, page_path):
             self.wfile.write(body)
 
         def _json(self, obj, code=200):
-            self._send(json.dumps(obj, allow_nan=False, default=str), "application/json", code)
+            self._send(json.dumps(obj, allow_nan=False, default=str, separators=(",", ":")),
+                       "application/json", code)
 
         def do_GET(self):
             if not self._auth_ok():
                 return
             u = urlparse(self.path)
             q = {k: v[0] for k, v in parse_qs(u.query).items()}
-            try:
-                if u.path in ("/", "/index.html"):
-                    with open(page_path, "rb") as fh:
-                        return self._send(fh.read(), "text/html; charset=utf-8")
-                if u.path == "/api/runs":
-                    return self._json({"runs": store.list(), "now": time.time()})
-                if u.path.startswith("/api/"):
-                    return self._run_api(u.path, q)
-                self._send("not found", "text/plain", 404)
-            except (BrokenPipeError, ConnectionResetError):
-                pass
-
-        def _run_api(self, path, q):
-            run = store.get(q.get("name"))
-            if run is None:
-                return self._json({"error": "no such run"}, 404)
 
             def num(key):
                 try:
@@ -425,43 +753,44 @@ def make_handler(store, password, page_path):
                     return v if math.isfinite(v) else None
                 except (KeyError, ValueError):
                     return None
-            i0, i1 = run.index_range(num("t0"), num("t1"))
-            if path == "/api/raw":
-                with open(run.path, "rb") as fh:
-                    data = fh.read(run.offset)
-                return self._send(data, "text/csv", extra={
-                    "Content-Disposition": f'attachment; filename="{run.name}"'})
-            if path == "/api/series":
-                points = int(min(max(num("points") or 1200, 10), 5000))
-                step, rows = run.series(i0, i1, points)
-                return self._json({
-                    "summary": run.summary(i0, i1), "full": run.summary() if q.get("full") else None,
-                    "step": step, "bin_s": BIN_S, "has_logic": run.has_logic,
-                    "date": run.date.isoformat() if run.date else None, "phases": PHASES,
-                    "cols": ["t_s", "wall_s", "mean_mA", "min_mA", "max_mA", "bins"]
-                            + (["phase", "int_low", "ri_low"] if run.has_logic else []),
-                    "rows": rows})
-            if path == "/api/details":
-                s = run.summary(i0, i1)
-                thresh = num("wake_ma") or s.get("wake_thresh_ma") or 10
-                return self._json({"summary": s, "wake_thresh_ma": thresh,
-                                   "wakes": run.wakes(i0, i1, thresh),
-                                   "phases": run.phases(i0, i1)})
-            if path == "/api/csv":
-                points = int(min(max(num("points") or 1200, 10), 200000))
-                _, rows = run.series(i0, i1, points)
-                buf = io.StringIO()
-                w = csv.writer(buf)
-                w.writerow(["t_s", "wall", "mean_mA", "min_mA", "max_mA", "bins"]
-                           + (["phase", "phase_name", "int_low", "ri_low"] if run.has_logic else []))
-                for r in rows:
-                    out = [r[0], run.wall_iso(r[1]) or r[1], *r[2:6]]
-                    if run.has_logic:
-                        out += [r[6], phase_name(r[6]), r[7], r[8]]
-                    w.writerow(out)
-                return self._send(buf.getvalue(), "text/csv", extra={
-                    "Content-Disposition": f'attachment; filename="{run.name[:-4]}-{len(rows)}pts.csv"'})
-            self._json({"error": "unknown"}, 404)
+            try:
+                if u.path in ("/", "/index.html"):
+                    with open(page_path, "rb") as fh:
+                        return self._send(fh.read(), "text/html; charset=utf-8")
+                if u.path == "/api/runs":
+                    return self._json(store.runs_list())
+                if u.path == "/api/timeline":
+                    points = int(min(max(num("points") or 1200, 10), 5000))
+                    return self._json(store.timeline(num("t0"), num("t1"), points))
+                if u.path == "/api/wakes":
+                    t0, t1 = num("t0"), num("t1")
+                    if t0 is None or t1 is None or not 0 < t1 - t0 <= WAKES_MAX_S:
+                        return self._json({"error": f"give t0 and t1 at most {WAKES_MAX_S // 3600} h apart"}, 400)
+                    return self._json({"awake_ma": AWAKE_MA, "wakes": store.wakes(t0, t1)})
+                if u.path == "/api/csv":
+                    points = int(min(max(num("points") or 1200, 10), 200000))
+                    tl = store.timeline(num("t0"), num("t1"), points)
+                    buf = io.StringIO()
+                    w = csv.writer(buf)
+                    w.writerow(["time", "dur_s", "mean_mA", "min_mA", "max_mA", "bins", "phase",
+                                "file"] + [l["key"] for l in LANES])
+                    for r in tl["rows"]:
+                        w.writerow([dt.datetime.fromtimestamp(r[0]).isoformat(timespec="milliseconds"),
+                                    r[1], r[2], r[3], r[4], r[5], phase_name(r[6]),
+                                    tl["files"][r[7]]["name"]] + r[8:])
+                    return self._send(buf.getvalue(), "text/csv", extra={
+                        "Content-Disposition": f'attachment; filename="ppk-{len(tl["rows"])}pts.csv"'})
+                if u.path == "/api/raw":
+                    run = store.get(q.get("name"))
+                    if run is None:
+                        return self._json({"error": "no such run"}, 404)
+                    with open(run.path, "rb") as fh:
+                        data = fh.read(run.offset)
+                    return self._send(data, "text/csv", extra={
+                        "Content-Disposition": f'attachment; filename="{run.name}"'})
+                self._send("not found", "text/plain", 404)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
     return Handler
 
@@ -473,11 +802,24 @@ def main():
     ap.add_argument("--runs", default=os.path.join(HERE, "ppk_runs"), help="folder of run CSVs")
     ap.add_argument("--password", default=os.environ.get("PPK_WEB_PASSWORD", ""),
                     help="require this password (or set PPK_WEB_PASSWORD); any user name")
+    ap.add_argument("--list", action="store_true", help="index the files, print the timeline, exit")
     args = ap.parse_args()
 
     runs_dir = os.path.abspath(os.path.expanduser(args.runs))
-    page = os.path.join(HERE, "ppk_web.html")
     store = Store(runs_dir)
+    if args.list:
+        store.update(force_write=True)
+        files = store.files()
+        for i, s in enumerate(store.sessions(files)):
+            print(f"session {i}: {dt.datetime.fromtimestamp(s['start']):%Y-%m-%d %H:%M} -> "
+                  f"{dt.datetime.fromtimestamp(s['end']):%Y-%m-%d %H:%M}")
+            for f in files:
+                if f["name"] in s["files"]:
+                    print(f"   {f['name']:<44} {dt.datetime.fromtimestamp(f['start']):%m-%d %H:%M:%S} -> "
+                          f"{dt.datetime.fromtimestamp(f['end']):%m-%d %H:%M:%S}  "
+                          f"{(f['end'] - f['start']) / 3600:6.2f} h")
+        return
+    page = os.path.join(HERE, "ppk_web.html")
     threading.Thread(target=store.scan_forever, daemon=True).start()
     srv = ThreadingHTTPServer((args.host, args.port), make_handler(store, args.password, page))
     srv.daemon_threads = True

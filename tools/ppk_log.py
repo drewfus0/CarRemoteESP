@@ -236,7 +236,9 @@ def main():
                         live.append(mean)
                         mah += mean * BIN_S / 3600
                         bwall = wall - dt.timedelta(seconds=(k - 1 - i) * BIN_S)
-                        w.writerow([f"{bin_end:.1f}", bwall.strftime("%H:%M:%S.%f")[:-5],
+                        # Full local date and time (was HH:MM:SS.f only), so files can be placed on
+                        # one timeline; the Pi's clock may still be stale until it syncs.
+                        w.writerow([f"{bin_end:.1f}", bwall.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-5],
                                     f"{mean:.3f}", f"{mx:.1f}", phase, phase_name(phase),
                                     int_low, ri_low])
                         bin_end += BIN_S
