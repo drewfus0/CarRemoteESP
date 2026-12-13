@@ -64,7 +64,8 @@ The deploy prints your page URL: `https://<project>.web.app`.
        owner:  "<your UID from the page>"
        device: "<the device user's UID from Authentication>"
    ```
-   The rules let only the device write `status`/`history`/`ack`, and only you write `cmd`. Nobody can read or change `acl` except through the console.
+   The rules let only the device write `status`/`history`/`ack`, and only you write `cmd`.
+   *Since 2026-12-13 (W1):* more owner accounts can be added as `acl/crz/owners/<UID>: true` (the single `owner` entry still works). Nobody can read or change `acl` except through the console.
 3. Reload the page. It now shows the dashboard (empty until the device reports).
 
 ## 5. Flash and watch the device

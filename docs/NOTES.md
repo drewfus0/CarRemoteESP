@@ -199,9 +199,59 @@ Yes, its own page. Graphs need width and a few controls, and they'd crowd the ma
 | W5 | Hardware: socket voltage sense | Car tile and per-trip voltage (§5) |
 | W6 | Phase 3/4 | Lock tile, signed Lock/Unlock (§6) |
 
-#### Questions for you
+#### Questions for you (answered 2026-12-13)
 1. Phone only, or does it need to work well on a desktop too (side-by-side map and timeline)?
+   **Answer:** phone first, then desktop.
 2. Is anyone else going to use the page (a second owner account), or just you?
+   **Answer:** mostly just me, but want other accounts (maybe just a backup account of mine).
 3. ntfy.sh is public-by-topic-name (a long random topic is effectively private). OK, or prefer a Telegram bot?
+   **Answer:** can we make our own phone app, with a widget showing basic info, listening to Firebase? Also have the website receive pass-through notifications?
 4. W1 can start now without firmware changes. Want it next?
+   **Answer:** yes.
 
+#### What the answers change (Claude, 2026-12-13)
+
+**1. Phone first, then desktop.** ~~Two columns at ≥ 1000 px~~ **Decided 2026-12-13: keep a single column at every width** (centred, max 900 px wide on desktop). The timeline scrolls inside its card so Commands and Settings stay close.
+
+**Note (2026-12-13): the Raspberry Pi is only for testing.** It goes to other projects once development is done, so nothing the car depends on in daily use (alerts, hosting) may run on it.
+
+**2. More than one owner.** Today the rules allow one owner UID (`/acl/<car>/owner`). Change to a set: `/acl/<car>/owners/<uid>: true`, keeping `owner` working during the switch. Things to get right:
+- **Command `seq`:** the device accepts only a rising `seq`. Two accounts must not reuse numbers: the page already reads the last `cmd`/`ack` seq before writing, so it keeps working as long as every page does that.
+- **Phase 4 signing:** each account (and each phone/PC) enrols its own public key; the device keeps a short list (already in DESIGN §6.1). Removing an account = remove its UID from `owners` and its key from the list.
+- **Audit:** write the sender's UID into each `cmd` so the ack/timeline shows who did what.
+
+**3. Own phone app, widget, and notifications on the website.** The hard part isn't the app, it's **who sends the push** when the phone isn't looking. Options:
+
+| Way to deliver alerts | How | Pros | Cons |
+|---|---|---|---|
+| **a. Page only (no push)** | The open page listens to `/alerts` and shows a browser notification | Free, no new parts | Only while the page is open. Not real push |
+| **b. ntfy (hosted or self-hosted)** | Device POSTs each alert to an ntfy topic (~0.5 KB, one HTTPS request). Phone gets it from the ntfy Android app; the website/PWA can also subscribe (ntfy supports browser Web Push and a JSON/WebSocket stream) | Instant, free, works with no Firebase changes. Hosted ntfy.sh needs nothing of ours to run | Hosted ntfy.sh topics are private only by obscurity (a long random name); access-controlled topics are a paid ntfy.sh feature. Self-hosting needs an always-on server: **not the Pi** (testing only) |
+| **c. Firebase Cloud Messaging (FCM)** | A Cloud Function fires on each new `/alerts` entry and sends an FCM push to the app/PWA | The "proper" Firebase way; one system | Cloud Functions need the **Blaze** (pay-as-you-go) plan with a billing card, though this volume stays inside the free allowance. The device can't send FCM itself without holding a project admin key (too risky in the car) |
+| d. Telegram bot | Device POSTs to the Telegram API | Free, instant | Alerts live in a chat app; no widget |
+
+**App options**
+- **PWA (installable page):** W1 already adds a manifest. On Android Chrome it installs to the home screen, opens full-screen, and can receive Web Push (via b or c). **No home-screen widget** on Android for PWAs today. On Windows, an installed PWA gets its own window and taskbar icon; Windows 11 has experimental PWA widgets, not worth relying on.
+- **Native Android app** (Kotlin + Jetpack Compose, Firebase Android SDK):
+  - Live view: the Firebase SDK listener while the app is open.
+  - **Home-screen widget** (Jetpack Glance): device battery / days left, last fix age, mode, lock state. Android only lets widgets refresh every ≥ 15–30 min on a timer (WorkManager) to save the phone's battery; for instant updates a push (b via UnifiedPush, or c) wakes the app to refresh the widget.
+  - Notifications: same senders as above; the app can be an ntfy/UnifiedPush receiver itself, so no Firebase plan change.
+  - Cost: a second codebase (Android Studio, signing, sideload the APK; Play Store not needed for personal use).
+  - "Listening to Firebase" in the background all the time isn't practical: Android stops background connections. Push + periodic refresh is how it has to work.
+- **Desktop widget:** simplest is the installed PWA window kept open; a true tray widget would be a small separate app (Python/Tauri) reading the same RTDB, later if wanted.
+
+**Recommendation**
+1. **W1** (now): new layout, PWA manifest, page-side browser notifications while open (option a), multi-owner rules.
+2. **W4**: device → **hosted ntfy.sh** (option b) on a long random topic (~30+ characters, kept in `secrets.h` and `/cars/crz/ui`, never in the repo). Messages carry only the alert type and time, **no position**, with a link to the page, so a guessed topic leaks nothing useful. Phone gets instant alerts via the ntfy app; the website subscribes too ("pass-through" notifications). No Blaze plan, nothing on the Pi. If obscurity isn't enough: a Telegram bot (d, private chat) or a paid ntfy.sh reserved topic.
+3. **Later, if the widget is really wanted:** native Android app with a Glance widget, using ntfy/UnifiedPush for instant refresh. Revisit FCM (option c) only if moving to Blaze anyway.
+
+
+#### W1 built (Claude, 2026-12-13; not deployed yet)
+- **Layout:** Where (map + "Parked since…" line and fix age/quality; marker greyed when the fix is over 2 h old) → Is it OK (tiles, non-green ones first) → battery 7-day chart → What happened (trips + alerts by day, tap a trip to show it) → Commands → Settings. Single column at every width (max 900 px on desktop).
+- **Debug** moved to `debug.html` (debug mode, diag, test tools, log, Wi-Fi scan, OTA). Shared code in `common.js`, styles in `style.css`.
+- **Days left:** from **resting voltage**, not the gauge %. On this week's data the gauge % climbs 45 → 60 % at rest after a drive, which a drain fit reads as charging. Method: highest reading per hour (check-ins sag 50–100 mV under radio load), latest parked stretch in 24 h (ends at a rise of > 20 mV or a gap > 3 h), a typical Li-ion voltage→% curve, straight-line fit. Gives 5–12 mA over the week vs ~8.5 mA measured, so a rough guide. Cell name/capacity set on the page (`/cars/crz/ui`) and used for the mA figure.
+- **Chart:** hourly resting voltage, 7 days; green = charging/on power (estimated from rises), blue ticks = moving.
+- **History pruning:** a "Keep history" setting (forever / 30 / 90 / 365 days), **default forever**, with a confirm. The proposal said 30 days, but that would delete the 2026-11-17/19 trip data the phase docs refer to within days, so it's opt-in.
+- **Owners:** rules accept `acl/crz/owners/<uid>: true` as well as the old `owner`; each command records `by` (sender UID).
+- **Installable:** manifest, icons, a minimal service worker. Notifications for new alerts **only while the page is open** (Settings checkbox, per browser). Push with the page closed is W4 (ntfy).
+- **Parked since:** end of the last real trip; a motion wake that went nowhere isn't a trip. This week has no real trips, only false motion wakes (0.20's stricter motion confirm should cut those).
+- **Checked:** (two-column version) both pages loaded against a local copy of this week's data with a mocked Firebase (no console errors, phone and desktop layouts, trip selection, trip table). **Not checked with the real sign-in or rules** until deployed.

@@ -185,6 +185,7 @@ const CONFIG_FIELDS = [
 const CMD_FIELDS = [
   ["action", "Command", f.text, "What was asked: ping, locate, config, diag, log, reboot, ota, debug…"],
   ["issuedAt", "Sent at", f.ms, "When the website queued it."],
+  ["by", "Sent by", f.text, "UID of the owner account that sent it."],
   ["seq", "Sequence number", f.seq, "Always increases; the device ignores a command it has already run."],
   ["value", "Value", f.text, "The command's setting, if it has one."],
   ["cell", "Allow mobile data", f.bool, "For firmware updates: allowed to download over 4G."],
@@ -192,6 +193,12 @@ const CMD_FIELDS = [
   ["config", "Settings to change", null, "Only the settings being changed.", { sub: CONFIG_FIELDS }],
   ["exp", "Expires", f.epoch, "Signed commands (Phase 4) stop working after this."],
   ["sig", "Signature", f.sha, "Signed commands (Phase 4)."],
+];
+
+const UI_FIELDS = [
+  ["cellName", "Cell", f.text, "Name of the fitted 18650, for reference."],
+  ["cellMah", "Cell capacity", (v) => `${v} mAh`, "Used to turn the battery drain from %/h into mA."],
+  ["keepDays", "Keep history", (v) => (Number(v) ? `${v} days` : "forever"), "History older than this is deleted when the main page opens. 0 = keep forever."],
 ];
 
 const ACK_FIELDS = [
@@ -368,6 +375,12 @@ const SECTIONS = [
     summary: (v) => (v ? `Revision ${v.rev}, check-in every ${duration(v.intervalS ?? 0)}` : "Not written yet"),
   },
   {
+    id: "ui", title: "Page settings", path: `${carPath}/ui`,
+    intro: "Settings for the website, shared by all owner accounts. The device doesn't read them. Change them on the main page under Settings.",
+    render: (v) => (v ? fieldTable(v, UI_FIELDS) : empty("Not set yet: the page uses a 2000 mAh cell and keeps history forever.")),
+    summary: (v) => (v ? `${v.cellMah ?? 2000} mAh cell, keep history ${Number(v.keepDays) ? `${v.keepDays} days` : "forever"}` : "Defaults"),
+  },
+  {
     id: "cmd", title: "Last command sent", path: `${carPath}/cmd`,
     intro: "The most recent command from the website. Only one is kept; a new command replaces it.",
     render: (v) => (v ? fieldTable(v, CMD_FIELDS) : empty("No command has been sent.")),
@@ -454,7 +467,7 @@ function buildHistorySection(card) {
   const today = el("button", {}, "Today");
   card.append(
     el("p", { class: "intro" }, "Every report the device has logged: one point a minute while moving, one per check-in while parked. " +
-      "Kept for about 30 days. The main page's trips are built from these points. Pick a day to see its points."),
+      "Kept until the main page deletes it (Settings, Keep history; forever unless set). The main page's trips are built from these points. Pick a day to see its points."),
     el("p", { class: "muted", id: "histRange" }, ""),
     el("div", { class: "row" }, prev, picker, next, today),
     el("div", { class: "chips", id: "histSummary" }),
@@ -566,7 +579,7 @@ function overviewSet(id, text) {
 }
 
 const SECTION_HELP = {
-  history: "Every position/battery report, kept about 30 days.",
+  history: "Every position/battery report, kept as set in the main page's Settings.",
   alerts: "Things the device warned about: moved, low battery, heat, crashes.",
 };
 

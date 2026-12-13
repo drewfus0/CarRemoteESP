@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CR-Z Remote: debug</title>
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="theme-color" content="#2563eb">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1><a href="./" class="home">CR-Z Remote</a> · Debug</h1>
+  <div class="row">
+    <a href="./">Main page</a>
+    <a href="data.html">All data</a>
+    <span id="who" class="muted"></span>
+    <button id="signOut" hidden>Sign out</button>
+  </div>
+</header>
+
+<main>
+  <section id="signedOut" class="card" hidden>
+    <p>Sign in to see the car.</p>
+    <button id="signIn" class="primary">Sign in with Google</button>
+  </section>
+
+  <section id="noAccess" class="card" hidden>
+    <h2>No access yet</h2>
+    <p>This account isn't an owner of <b class="carId"></b>. In the Firebase console, add
+       <code>acl/<span class="carId"></span>/owners/&lt;UID&gt;: true</code> for this UID:</p>
+    <p><code id="myUid"></code></p>
+  </section>
+
+  <div id="app" hidden>
+    <div id="fakeBanner" hidden></div>
+
+    <section class="card">
+      <h2>Debug mode</h2>
+      <div class="row">
+        <button id="debugOn">Turn on debug mode (60 min)</button>
+        <button id="debugOff" hidden>Turn off debug mode</button>
+      </div>
+      <p class="muted" id="debugState" style="margin:6px 0 10px"></p>
+      <div class="row">
+        <button id="diagBtn">Diagnostics</button>
+        <button id="rebootBtn">Reboot device</button>
+        <button id="resetDataBtn">Reset data counter</button>
+      </div>
+      <p id="cmdState" style="margin-bottom:0"></p>
+    </section>
+
+    <section class="card">
+      <h2>Test tools <span class="muted" style="font-weight:400">(debug mode only; fake values expire after 60 minutes)</span></h2>
+      <div class="row">
+        <button id="fakeMoveBtn">Fake "moved" (10 min)</button>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <label class="row">Fake battery <input type="number" id="fakeBatt" min="0" max="4300" step="10" placeholder="mV"></label>
+        <button id="setFakeBatt">Set</button>
+        <span class="muted">low &lt; 3550, shutdown &lt; 3350, 0 = clear</span>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <label class="row">Fake board temp <input type="number" id="fakeBoard" min="0" max="100" step="1" placeholder="°C"></label>
+        <button id="setFakeBoard">Set</button>
+        <span class="muted">hot ≥ 60, critical ≥ 70, 0 = clear</span>
+      </div>
+      <p class="muted" id="diagMeta" style="margin-bottom:0"></p>
+      <pre id="diagOut" hidden></pre>
+    </section>
+
+    <section class="card">
+      <h2>Log</h2>
+      <div class="row">
+        <button id="logBtn">Get log</button>
+        <label class="row">Level
+          <select id="logLevel"><option value="info">info</option><option value="debug">debug</option></select>
+        </label>
+        <button id="setLogLevel">Set</button>
+        <button id="crashBtn" title="Test: crash the device to check the crash alert and log">Test crash</button>
+      </div>
+      <p class="muted" id="logMeta" style="margin-bottom:0"></p>
+      <pre id="logOut" hidden></pre>
+    </section>
+
+    <section class="card">
+      <h2>Wi-Fi</h2>
+      <div class="row"><button id="wifiScanBtn">Scan Wi-Fi</button></div>
+      <p class="muted" id="wifiMeta" style="margin-bottom:0"></p>
+      <pre id="wifiOut" hidden></pre>
+    </section>
+
+    <section class="card">
+      <h2>Firmware update</h2>
+      <p class="muted" id="otaInfo" style="margin:0 0 8px"></p>
+      <div class="row">
+        <button id="otaBtn" disabled>Update firmware</button>
+        <label class="row"><input type="checkbox" id="otaCell"> allow cellular</label>
+      </div>
+      <p id="otaState" style="margin-bottom:0"></p>
+    </section>
+  </div>
+</main>
+
+<script type="module" src="debug.js"></script>
+</body>
+</html>

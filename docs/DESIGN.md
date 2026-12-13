@@ -238,7 +238,7 @@ DRIVING mode doesn't sleep. It runs tasks: `gnssTask` (1 Hz read, 60 s report), 
 `lock`, `unlock`, `locate` (force a GNSS fix next cycle), `fastpoll` (30 s polling for 10 min), `ble_on` (enable BLE for 30 min), `set_interval`, `ota_check`. Only `lock`/`unlock` need signing beyond Firebase rules, but signing everything is simpler.
 
 ### 4.4 Firebase data model
-*Original sketch below.* The real paths are `/cars/<car>/{status, history, cmd, ack, alerts, config, diag, log, wifiscan, otaStatus}`, `/ota/<car>/{manifest, chunks}` and `/acl/<car>/{owner, device}`; see `web/database.rules.json`, and the site's `/data.html` page for every field. Rules use the per-car ACL instead of hard-coded UIDs.
+*Original sketch below.* The real paths are `/cars/<car>/{status, history, cmd, ack, alerts, config, ui, diag, log, wifiscan, otaStatus}`, `/ota/<car>/{manifest, chunks}` and `/acl/<car>/{owner, owners/<uid>, device}`; see `web/database.rules.json`, and the site's `/data.html` page for every field. Rules use the per-car ACL instead of hard-coded UIDs.
 ```
 /cars/crz/status      {ts, lat, lon, hdop, fixTs, cabinC, battMv, carMv, ign, mode, rssi, fw}
 /cars/crz/history/<ts> {lat, lon, cabinC, battMv}      ← device writes; web prunes > 30 days

@@ -13,7 +13,7 @@ A telematics and remote lock/unlock unit for a 2011 Honda CR-Z, built on a **Wav
 | `firmware/lib/Sim7670/` | Modem driver: AT port, power on/off (GPIO21), LTE attach, GNSS, TLS socket + HTTP/1.1 client |
 | `firmware/include/secrets.example.h` | Template for `secrets.h` (Firebase device user, Wi-Fi networks). `secrets.h` is git-ignored |
 | `firmware/tools/ota_publish.py` | Builds and publishes firmware to `/ota/<car>` for over-the-air update |
-| `web/` | Firebase Hosting page (`public/index.html`, `app.js`), data reference page (`public/data.html`), database rules |
+| `web/` | Firebase Hosting site: main page (`public/index.html`, `app.js`), debug page (`debug.html`, `debug.js`), data reference (`data.html`), shared `common.js` / `style.css`, installable-app files (`manifest.webmanifest`, `sw.js`, icons), database rules |
 | `tools/ppk_log.py` | Nordic PPK2 current logger (source meter or ampere mode, phase markers from the logic port). Runs on the PC or on the Pi trip logger |
 | `tools/ppk_web.py` | Web viewer for the PPK2 run CSVs (tables, graphs, live follow); runs on the Pi as `ppk-web`, reached through playit.gg |
 | `docs/` | Design and phase notes (below) |
@@ -115,7 +115,7 @@ The direction is set by [docs/NOTES.md](docs/NOTES.md) (2026-12-07 notes and the
 - [ ] C5 **HW/FW** Optional: sense-only lead to permanent 12 V (OBD pin 16 or a fuse tap) through the 1 MΩ divider; resting voltage and a "car battery weak" alert.
 
 **D. Website (NOTES "website revision")**
-- [ ] W1 **WEB** New layout (where / is it OK / what happened / do / settings); Debug panel to `debug.html`; battery days-left and 7-day chart; history pruning (> 30 days) from the page.
+- [x] W1 **WEB** New layout (where / is it OK / what happened / do / settings); Debug panel to `debug.html`; battery days-left and 7-day chart; history pruning (setting, off by default); installable page; several owner accounts. *Built 2026-12-13, not deployed yet.*
 - [ ] W1b **WEB** `graph.html` with a shared `fields.js` (labels, units, formats) used by the graph, trip table, `data.html` and CSV; ranges in the URL; bands for moving/charging/low battery; CSV of what's shown.
 - [ ] W1b **FW** Add `boardC`, `rh`, `wifiRssi`, `csq`, `crate`, `dataKB` to each history row so they can be graphed.
 - [ ] W2 **WEB** Marker from `status/lastFix` with age and quality; source icons (GPS + accuracy circle, home, cell-area circle); hourly GPS strip (needs P1–P3).

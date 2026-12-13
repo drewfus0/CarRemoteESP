@@ -1,23 +1,23 @@
-import { initializeApp } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
+// Main page: where the car is, is it OK, what happened, commands, settings.
 import {
-  getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged,
-} from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
-import {
-  getDatabase, ref, onValue, set, query, orderByKey, startAt, serverTimestamp, off,
+  ref, query, orderByKey, startAt, endAt, limitToFirst, get, update,
 } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-database.js";
-import { firebaseConfig, carId } from "./config.js";
+import {
+  db, carId, carPath, $, ago, setText, isMoving, listen, watchCommands, cmdWaiting,
+  sendCommand, renderCmdState, initAuth, onStatus, renderFakeBanner, alertText, newestFirst, swReady,
+} from "./common.js";
 
-const app = initializeApp(firebaseConfig);
-const auth = getAuth(app);
-const db = getDatabase(app);
-const $ = (id) => document.getElementById(id);
-const carPath = `cars/${carId}`;
+const DAY_S = 86400;
+const HISTORY_DAYS = 7;
+const PLAN_MB = 200;           // Lemon plan, per month
+const OLD_FIX_S = 2 * 3600;    // a fix older than this is drawn greyed out
+const DEFAULT_CELL_MAH = 2000;
 
 let status = null;
-let lastCmd = null;
-let lastAck = null;
 let config = null;  // the device's settings, mirrored by firmware 0.12+ (null before)
-let listeners = [];
+let ui = {};        // page settings shared by all owners: /cars/<car>/ui
+let points = [];    // history rows, last HISTORY_DAYS days, oldest first
+let alerts = [];    // [key, alert], newest first
 
 // --- Map -------------------------------------------------------------------
 const map = L.map("map", { zoomControl: true }).setView([-25.3, 133.8], 4);
@@ -25,32 +25,27 @@ L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
   maxZoom: 19,
   attribution: "&copy; OpenStreetMap contributors",
 }).addTo(map);
+const carIcon = (old) => L.divIcon({
+  className: "car-pin" + (old ? " old" : ""),
+  iconSize: [30, 30],
+  iconAnchor: [15, 15],
+  html: `<svg viewBox="0 0 30 30" width="30" height="30"><circle cx="15" cy="15" r="13" fill="#111827" stroke="#fff" stroke-width="2.5"/>` +
+    `<path d="M8.5 17.5 L10 13 Q10.6 11.5 12.2 11.5 H17.8 Q19.4 11.5 20 13 L21.5 17.5 V20.5 H19.5 V19 H10.5 V20.5 H8.5 Z" fill="#fff"/></svg>`,
+});
 // The car: a pin drawn above the trips so a trip's end dot never hides it.
-const marker = L.marker([0, 0], {
-  zIndexOffset: 1000,
-  keyboard: false,
-  icon: L.divIcon({
-    className: "car-pin",
-    iconSize: [30, 30],
-    iconAnchor: [15, 15],
-    html: `<svg viewBox="0 0 30 30" width="30" height="30"><circle cx="15" cy="15" r="13" fill="#111827" stroke="#fff" stroke-width="2.5"/>` +
-      `<path d="M8.5 17.5 L10 13 Q10.6 11.5 12.2 11.5 H17.8 Q19.4 11.5 20 13 L21.5 17.5 V20.5 H19.5 V19 H10.5 V20.5 H8.5 Z" fill="#fff"/></svg>`,
-  }),
-}).bindTooltip("");
-let statusPos = null;   // { ll, src } from the device status
-let historyPos = null;  // latest logged position, used if the status has none
+const marker = L.marker([0, 0], { zIndexOffset: 1000, keyboard: false, icon: carIcon(false) }).bindTooltip("");
 const tripsLayer = L.layerGroup().addTo(map);
 let centred = false;
 
 // --- Trips -------------------------------------------------------------------
-// History has a point per report: every minute while driving/moved, every 5-10 min parked.
-// A trip is a run of driving/moved points; a gap over TRIP_GAP_S or a parked point ends it.
+// History has a point per report: every minute while moving, every 5-10 min parked.
+// A trip is a run of moving points; a gap over TRIP_GAP_S or a parked point ends it.
 const TRIP_GAP_S = 15 * 60;
 const PARKED_LINK_S = 3 * 3600;  // a parked check-in this recent marks where the trip began
 const MOVING = new Set(["moving", "driving", "moved"]);
 const TRIP_COLOURS = ["#2563eb", "#db2777", "#059669", "#d97706", "#7c3aed", "#0891b2"];
 let trips = [];
-let selectedTrip = null;  // index into trips, or null for all
+let selectedTrip = null;  // index into trips, or null for "last 24 h"
 
 function distM(a, b) {
   const R = 6371000, k = Math.PI / 180;
@@ -67,16 +62,15 @@ function bearingDeg(a, b) {
   return (Math.atan2(y, x) / k + 360) % 360;
 }
 
-function splitTrips(points) {
+function splitTrips(rows) {
   const out = [];
   let cur = null;
   // A trip starts where the car was parked, not where the device first noticed it moving
   // (parked check-ins are 5-10+ min apart, so that can be several km down the road).
   let lastPos = null;       // last point with a position
   let lastParked = null;    // the last parked check-in, with or without a position
-  // Every history row of the trip (for the table), including ones with no fresh position.
   const lastT = (trip) => trip.rows[trip.rows.length - 1].t;
-  for (const p of points) {
+  for (const p of rows) {
     if (!MOVING.has(p.mode)) {
       if (cur) { out.push(cur); cur = null; }
       lastParked = p;
@@ -90,7 +84,6 @@ function splitTrips(points) {
       if (!located) continue;
       cur = { pts: [], rows: [] };
       if (lastPos && lastParked && p.t - lastParked.t <= PARKED_LINK_S) {
-        // Left somewhere between the last parked check-in and this point.
         cur.pts.push({ lat: lastPos.lat, lon: lastPos.lon, t: lastParked.t, parked: true });
         cur.rows.push({ ...lastParked, lat: lastPos.lat, lon: lastPos.lon, leadIn: true });
         cur.movingBy = p.t;
@@ -103,8 +96,7 @@ function splitTrips(points) {
   }
   if (cur) out.push(cur);
   for (const trip of out) {
-    // Drop the tail where it sat still before the device noticed (e.g. moved -> parked_recent
-    // waits several minutes), so the end time is when it actually stopped.
+    // Drop the tail where it sat still before the device noticed, so the end time is when it stopped.
     const pts = trip.pts;
     while (pts.length > 2 && distM(pts[pts.length - 2], pts[pts.length - 1]) < 30) pts.pop();
     trip.km = pts.slice(1).reduce((s, p, i) => s + distM(pts[i], p), 0) / 1000;
@@ -116,13 +108,23 @@ function splitTrips(points) {
 
 const timeFmt = (t) => new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 const dayFmt = (t) => new Date(t * 1000).toLocaleDateString([], { weekday: "short" });
+const fullTime = (t) => new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+const fmtNum = (v, d = 0) => (v == null || Number.isNaN(v) ? "" : Number(v).toFixed(d));
+const nowS = () => Math.floor(Date.now() / 1000);
+
+function dayLabel(t) {
+  const d = new Date(t * 1000), today = new Date();
+  const days = Math.round((new Date(today.toDateString()) - new Date(d.toDateString())) / 864e5);
+  if (days === 0) return "Today";
+  if (days === 1) return "Yesterday";
+  return d.toLocaleDateString([], { weekday: "long", day: "numeric", month: "short" });
+}
 
 function arrowIcon(colour, deg) {
   return L.divIcon({
     className: "trip-arrow",
     iconSize: [20, 20],
     iconAnchor: [10, 10],
-    // A disc in the trip's colour with a white chevron, so it stands out on the line.
     html: `<svg viewBox="0 0 20 20" width="20" height="20" style="transform:rotate(${deg.toFixed(0)}deg)">` +
       `<circle cx="10" cy="10" r="9" fill="${colour}" stroke="#fff" stroke-width="1.5"/>` +
       `<path d="M6 12.5 L10 6 L14 12.5" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
@@ -142,21 +144,19 @@ function drawTrip(trip, colour, faded) {
   } else {
     L.polyline(ll, { color: colour, weight: 4, opacity }).addTo(g).bindTooltip(tip, { sticky: true });
   }
-  {
-    // A chevron every ~10 % of the trip (at least 300 m apart), pointing the way it went.
-    const spacing = Math.max(300, (trip.km * 1000) / 10);
-    let next = spacing / 2, run = 0;
-    for (let i = 1; i < trip.pts.length; i++) {
-      const a = trip.pts[i - 1], b = trip.pts[i];
-      const d = distM(a, b);
-      while (d > 0 && run + d >= next) {
-        const f = (next - run) / d;
-        const at = [a.lat + (b.lat - a.lat) * f, a.lon + (b.lon - a.lon) * f];
-        L.marker(at, { icon: arrowIcon(colour, bearingDeg(a, b)), interactive: false, keyboard: false, opacity: faded ? 0.75 : 1 }).addTo(g);
-        next += spacing;
-      }
-      run += d;
+  // A chevron every ~10 % of the trip (at least 300 m apart), pointing the way it went.
+  const spacing = Math.max(300, (trip.km * 1000) / 10);
+  let next = spacing / 2, run = 0;
+  for (let i = 1; i < trip.pts.length; i++) {
+    const a = trip.pts[i - 1], b = trip.pts[i];
+    const d = distM(a, b);
+    while (d > 0 && run + d >= next) {
+      const f = (next - run) / d;
+      const at = [a.lat + (b.lat - a.lat) * f, a.lon + (b.lon - a.lon) * f];
+      L.marker(at, { icon: arrowIcon(colour, bearingDeg(a, b)), interactive: false, keyboard: false, opacity: faded ? 0.75 : 1 }).addTo(g);
+      next += spacing;
     }
+    run += d;
   }
   const first = trip.pts[0], last = trip.pts[trip.pts.length - 1];
   L.circleMarker([first.lat, first.lon], { radius: 6, color: colour, weight: 3, fillColor: "#fff", fillOpacity: 1, opacity })
@@ -168,39 +168,19 @@ function drawTrip(trip, colour, faded) {
   return g;
 }
 
-function renderTrips() {
+// With nothing selected the map shows the last 24 h of trips (older ones faded); a trip picked in
+// the timeline is shown on its own.
+function renderMapTrips() {
   tripsLayer.clearLayers();
-  trips.forEach((trip, i) => {
-    const show = selectedTrip === null || selectedTrip === i;
-    if (!show) return;
-    // With all trips shown, older ones are faded so the latest stands out.
-    const faded = selectedTrip === null && i < trips.length - 1;
-    tripsLayer.addLayer(drawTrip(trip, trip.colour, faded));
-  });
-  // The latest trip is drawn last, so it sits on top.
-  const list = $("tripList");
-  list.replaceChildren();
-  $("tripsCard").hidden = trips.length === 0;
-  [...trips].reverse().forEach((trip) => {
-    const i = trips.indexOf(trip);
-    const li = document.createElement("li");
-    const btn = document.createElement("button");
-    btn.className = "trip" + (selectedTrip === i ? " selected" : "");
-    const mins = Math.max(1, Math.round((trip.end - trip.start) / 60));
-    btn.innerHTML = `<span class="swatch" style="background:${trip.colour}"></span>` +
-      `<span class="when">${dayFmt(trip.start)} ${timeFmt(trip.start)} → ${timeFmt(trip.end)}</span>` +
-      `<span class="muted">${trip.km.toFixed(1)} km · ${mins} min</span>`;
-    btn.onclick = () => selectTrip(selectedTrip === i ? null : i);
-    li.append(btn);
-    list.append(li);
-  });
-  renderTripTable();
+  const since = nowS() - DAY_S;
+  const shown = selectedTrip === null
+    ? trips.map((t, i) => i).filter((i) => trips[i].end >= since)
+    : [selectedTrip];
+  shown.forEach((i, n) => tripsLayer.addLayer(drawTrip(trips[i], trips[i].colour, selectedTrip === null && n < shown.length - 1)));
+  $("allTrips").hidden = selectedTrip === null;
 }
 
 // --- Trip table: every history row of the selected trip ---------------------------------
-const fmtNum = (v, d = 0) => (v == null || Number.isNaN(v) ? "" : Number(v).toFixed(d));
-const fullTime = (t) => new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
-
 function tripRows(trip) {
   // Distance and speed only between fresh positions; stale rows repeat the last fix.
   let prev = null, total = 0;
@@ -273,164 +253,355 @@ function downloadTripCsv() {
   }
   const url = URL.createObjectURL(new Blob([lines.join("\n") + "\n"], { type: "text/csv" }));
   const a = document.createElement("a");
-  const d = new Date(trip.start * 1000);
   a.href = url;
-  a.download = `trip-${d.toISOString().slice(0, 16).replace(/[:T]/g, "")}.csv`;
+  a.download = `trip-${new Date(trip.start * 1000).toISOString().slice(0, 16).replace(/[:T]/g, "")}.csv`;
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function selectTrip(i) {
   selectedTrip = i;
-  renderTrips();
-  const pts = (i === null ? trips.flatMap((t) => t.pts) : trips[i].pts).map((p) => [p.lat, p.lon]);
-  if (i === null && carPos()) pts.push(carPos().ll);
+  renderMapTrips();
+  renderTripTable();
+  renderTimeline();
+  const since = nowS() - DAY_S;
+  const pts = (i === null ? trips.filter((t) => t.end >= since).flatMap((t) => t.pts) : trips[i].pts).map((p) => [p.lat, p.lon]);
+  const c = carPos();
+  if (i === null && c) pts.push(c.ll);
   if (pts.length) map.fitBounds(L.latLngBounds(pts), { padding: [30, 30], maxZoom: 16 });
+  if (i !== null) $("where").scrollIntoView({ behavior: "smooth" });
+}
+
+// --- Where -------------------------------------------------------------------
+// Fix time from the status: the device reports how old its fix was when it sent the status.
+function fixTimeMs(s) {
+  return s?.fixAgeS != null && s.ts ? s.ts - s.fixAgeS * 1000 : null;
 }
 
 function carPos() {
-  if (statusPos) return statusPos;
-  if (historyPos) return { ll: historyPos, src: "history" };
-  return null;
+  if (status?.lat != null) {
+    const src = status.posSrc === "parked" ? "parked" : "gps";
+    const fixMs = fixTimeMs(status);
+    return { ll: [status.lat, status.lon], src, old: src === "gps" && fixMs != null && Date.now() - fixMs > OLD_FIX_S * 1000 };
+  }
+  const last = [...points].reverse().find((p) => p.lat != null && !p.stale);
+  return last ? { ll: [last.lat, last.lon], src: "history", old: nowS() - last.t > OLD_FIX_S } : null;
 }
 
-const CAR_TIPS = { gps: "Car (GPS)", parked: "Car (saved parked spot, no fix since restart)", history: "Car (last logged position)" };
 function updateCar() {
   const c = carPos();
   if (!c) { marker.remove(); return; }
-  marker.setLatLng(c.ll).setTooltipContent(CAR_TIPS[c.src] || "Car").addTo(map);
+  const tips = { gps: "Car (GPS fix)", parked: "Car (saved parked spot)", history: "Car (last logged position)" };
+  marker.setLatLng(c.ll).setIcon(carIcon(c.old)).setTooltipContent(tips[c.src] + (c.old ? ", old" : "")).addTo(map);
   if (!centred) { map.setView(c.ll, 15); centred = true; }
 }
 
-function setHistory(points) {
-  const withPos = points.filter((p) => p.lat != null);
-  historyPos = withPos.length ? [withPos[withPos.length - 1].lat, withPos[withPos.length - 1].lon] : null;
+function renderWhere() {
+  const s = status;
+  if (!s) return;
+  let line, sub = [];
+  if (isMoving(s.mode)) {
+    const recent = [...points].reverse().find((p) => p.kmh != null && nowS() - p.t < 180);
+    const how = s.mode === "moving" && s.reason === "movement" ? "Moving (no ignition signal)" : "Driving";
+    line = recent ? `${how}, ${recent.kmh} km/h` : how;
+    sub.push(`updated ${ago(s.ts)}`, s.stream ? "live commands" : "no live link");
+  } else if (s.mode === "shutdown") {
+    line = "Device shut down: battery flat";
+    sub.push(`since ${ago(s.ts)}`, "wakes on ignition or every 6 h");
+  } else {
+    // Since the end of the last real trip (a motion wake that went nowhere isn't one).
+    const lt = trips[trips.length - 1];
+    line = lt ? `Parked since ${dayLabel(lt.end) === "Today" ? "" : `${dayFmt(lt.end)} `}${timeFmt(lt.end)}` : `Parked, no trips in ${HISTORY_DAYS} days`;
+    if (s.reason && s.reason !== "normal") sub.push(s.reason);
+  }
+  if (s.posSrc === "parked") sub.push("position: saved parked spot (no fresh GPS fix)");
+  else if (s.lat != null) {
+    const fixMs = fixTimeMs(s);
+    sub.push(`GPS fix ${fixMs ? ago(fixMs) : "?"}, ${s.sats ?? "?"} sats, HDOP ${s.hdop ?? "?"}`);
+  } else sub.push("no position yet");
+  if (ignitionSetting() !== "auto") sub.push(`ignition forced ${ignitionSetting()}`);
+  $("whereLine").textContent = line;
+  $("whereSub").textContent = sub.join(" · ");
   updateCar();
-  trips = splitTrips(points);
-  trips.forEach((t, i) => { t.colour = TRIP_COLOURS[i % TRIP_COLOURS.length]; });
-  if (selectedTrip !== null && selectedTrip >= trips.length) selectedTrip = null;
-  renderTrips();
 }
 
-// --- Rendering ---------------------------------------------------------------
-function ago(ms) {
-  const s = Math.max(0, Math.round((Date.now() - ms) / 1000));
-  if (s < 90) return `${s} s ago`;
-  if (s < 5400) return `${Math.round(s / 60)} min ago`;
-  if (s < 172800) return `${Math.round(s / 3600)} h ago`;
-  return `${Math.round(s / 86400)} days ago`;
-}
-
-function setText(id, text, cls) {
-  const el = $(id);
-  el.textContent = text;
-  el.className = el.className.replace(/\b(ok|warn|bad)\b/g, "").trim();
-  if (cls) el.classList.add(cls);
-}
-
-// Firmware 0.11+ has three states (moving, parked, shutdown) plus a reason; older firmware sent
-// the six old mode names, still handled here and in the history.
-const MODE_LABELS = {
-  moving: "Moving", parked: "Parked", shutdown: "Shut down",
-  driving: "Driving", moved: "Moved!", parked_recent: "Just parked", low_batt: "Low battery",
-};
-const isMoving = (m) => m === "moving" || m === "driving" || m === "moved";
-function modeLabel(s) {
-  if (s.mode === "moving") return s.reason === "movement" ? "Moved!" : "Driving";
-  return MODE_LABELS[s.mode] || s.mode || "–";
-}
-function modeWarn(s) {
-  return s.mode === "shutdown" || s.mode === "moved" || s.mode === "low_batt" ||
-    (s.mode === "moving" && s.reason === "movement") || s.reason === "low battery";
-}
+// --- Is it OK: tiles ------------------------------------------------------------
+const MODE_SHUT = (s) => s.mode === "shutdown";
 
 function renderLastSeen() {
   if (!status?.ts) return;
   const ageS = (Date.now() - status.ts) / 1000;
   const interval = status.intervalS || 600;
-  const cls = status.mode === "shutdown" ? "bad"
+  const cls = MODE_SHUT(status) ? "bad"
     : ageS < interval * 1.5 + 90 ? "ok" : ageS < interval * 3 + 90 ? "warn" : "bad";
   setText("lastSeen", ago(status.ts), cls);
   const next = status.ts + interval * 1000;
-  $("lastSeenSub").textContent = status.mode === "shutdown" ? "off until ignition"
-    : next > Date.now() ? `next check-in ~${Math.max(1, Math.round((next - Date.now()) / 60000))} min`
+  $("lastSeenSub").textContent = MODE_SHUT(status) ? "off until ignition"
+    : next > Date.now() ? `next ~${Math.max(1, Math.round((next - Date.now()) / 60000))} min`
     : "check-in due";
+  sortTiles();
 }
 
-const HEAT_CLS = { hot: "warn", critical: "bad" };
-function boardText(s) {
-  if (s.boardC == null) return "";
-  const t = `board ${Number(s.boardC).toFixed(0)} °C`;
-  return s.heat && s.heat !== "ok" ? `${t} (${s.heat})` : t;
+// State of charge from resting voltage: a typical Li-ion (NMC) curve at light load, down to the
+// firmware's shutdown at 3.35 V = 0 %. The fuel gauge's own % isn't used: after a drive it climbs
+// back by 10-15 % at rest (seen 2026-12-12/13), which a drain fit reads as charging.
+const SOC_CURVE = [[3350, 0], [3600, 5], [3680, 10], [3740, 20], [3770, 30], [3790, 40], [3820, 50],
+  [3870, 60], [3920, 70], [4000, 80], [4100, 90], [4200, 100]];
+function socFromMv(mv) {
+  if (mv <= SOC_CURVE[0][0]) return 0;
+  for (let i = 1; i < SOC_CURVE.length; i++) {
+    const [v1, p1] = SOC_CURVE[i], [v0, p0] = SOC_CURVE[i - 1];
+    if (mv <= v1) return p0 + ((mv - v0) / (v1 - v0)) * (p1 - p0);
+  }
+  return 100;
 }
 
-function renderStatus() {
+// One reading per hour: the highest (resting) one. Check-ins that sag under radio load read
+// 50-100 mV low and would otherwise look like drain followed by charging.
+function hourlyRestingMv(rows) {
+  const hours = new Map();
+  for (const p of rows) {
+    if (p.battMv == null) continue;
+    const mv = p.battRestMv ?? p.battMv, h = Math.floor(p.t / 3600);
+    const cur = hours.get(h);
+    if (!cur || mv > cur.mv) hours.set(h, { t: p.t, mv, moving: (cur?.moving ?? false) || MOVING.has(p.mode) });
+    else if (MOVING.has(p.mode)) cur.moving = true;
+  }
+  return [...hours.values()].sort((a, b) => a.t - b.t);
+}
+
+// Drain: a straight-line fit of state of charge over the latest stretch of parked check-ins in the
+// last 24 h, one reading per hour (hourlyRestingMv). The stretch ends where the voltage rose (it charged) or the data has a gap over 3 h.
+function batteryEstimate() {
+  const since = nowS() - DAY_S;
+  const pts = hourlyRestingMv(points.filter((p) => p.t >= since && !MOVING.has(p.mode) && p.mode !== "shutdown"));
+  if (pts.length < 3) return null;
+  const seg = [pts[pts.length - 1]];
+  for (let i = pts.length - 2; i >= 0; i--) {
+    if (seg[0].t - pts[i].t > 3 * 3600 || pts[i].mv < seg[0].mv - 20) break;
+    seg.unshift(pts[i]);
+  }
+  const spanH = (seg[seg.length - 1].t - seg[0].t) / 3600;
+  if (seg.length < 3 || spanH < 3) return null;
+  const n = seg.length;
+  const xs = seg.map((p) => p.t), ys = seg.map((p) => socFromMv(p.mv));
+  const mx = xs.reduce((a, v) => a + v, 0) / n, my = ys.reduce((a, v) => a + v, 0) / n;
+  let sxy = 0, sxx = 0;
+  for (let i = 0; i < n; i++) { sxy += (xs[i] - mx) * (ys[i] - my); sxx += (xs[i] - mx) ** 2; }
+  const slopeH = (sxy / sxx) * 3600;  // % per hour
+  const nowPct = Math.max(0, my + (sxy / sxx) * (xs[n - 1] - mx));
+  if (slopeH > -0.05) return { flat: true, spanH, soc: nowPct };
+  const drain = -slopeH;
+  const mah = Number(ui.cellMah) || DEFAULT_CELL_MAH;
+  return { drainPctH: drain, mA: (drain / 100) * mah, days: nowPct / drain / 24, spanH, soc: nowPct };
+}
+
+function renderBatteryTile() {
+  const s = status;
+  if (s?.battMv == null) return;
+  const mv = s.battRestMv ?? s.battMv, v = mv / 1000;
+  const est = batteryEstimate();
+  const pct = `~${Math.round(est?.soc ?? socFromMv(mv))} %`;
+  const crate = s.crate != null ? Number(s.crate) : null;
+  if (s.extPower) {
+    setText("batt", crate > 0.5 ? "Charging" : "On power", "ok");
+    $("battSub").textContent = [`${v.toFixed(2)} V`, pct].join(" · ");
+  } else if (est && !est.flat) {
+    const d = est.days;
+    setText("batt", d >= 10 ? `${Math.round(d)} days` : `${d.toFixed(1)} days`, d > 3 ? "ok" : d > 1 ? "warn" : "bad");
+    $("battSub").textContent = [`${v.toFixed(2)} V`, pct, `~${est.mA.toFixed(1)} mA`].join(" · ");
+  } else {
+    setText("batt", `${v.toFixed(2)} V`, v > 3.7 ? "ok" : v > 3.55 ? "warn" : "bad");
+    $("battSub").textContent = [pct, est?.flat ? "not draining" : "days left after 3 h parked"].join(" · ");
+  }
+  const cell = [ui.cellName, `${Number(ui.cellMah) || DEFAULT_CELL_MAH} mAh`].filter(Boolean).join(", ");
+  $("battNote").textContent = est && !est.flat
+    ? `Days left: from the last ${est.spanH.toFixed(0)} h parked, ${est.drainPctH.toFixed(2)} %/h on a ${cell} cell, ` +
+      "using resting voltage and a typical Li-ion curve. A rough guide; it assumes the car stays parked."
+    : `Cell: ${cell} (change in Settings).`;
+}
+
+function renderTiles() {
   const s = status;
   if (!s) return;
   renderLastSeen();
-  setText("mode", modeLabel(s), modeWarn(s) ? "warn" : null);
-  $("modeSub").textContent = [
-    s.reason && s.mode === "parked" && s.reason !== "normal" ? s.reason : "",
-    ignitionSetting() === "on" ? "ignition forced on" : ignitionSetting() === "off" ? "ignition forced off" : "",
-    s.ign ? "ignition on" : "",
-    isMoving(s.mode) ? (s.stream ? "live commands" : "no live link") : "",
-  ].filter(Boolean).join(" · ");
-  renderDebug();
-  const fake = s.fake;
-  $("fakeBanner").hidden = !fake;
-  if (fake) {
-    const parts = [];
-    if (fake.battMv != null) parts.push(`battery ${fake.battMv} mV`);
-    if (fake.boardC != null) parts.push(`board ${fake.boardC} °C`);
-    $("fakeBanner").textContent = `TEST VALUES ACTIVE: ${parts.join(", ")}` +
-      (fake.until ? ` (until ${new Date(fake.until * 1000).toLocaleTimeString()})` : "");
-  }
+  renderBatteryTile();
   if (s.cabinC != null) {
     $("tempLabel").textContent = "Cabin";
     const c = Number(s.cabinC);
-    setText("temp", `${c.toFixed(0)} °C`, c >= 50 ? "bad" : c >= 40 ? "warn" : null);
-    $("tempSub").textContent = [s.rh != null ? `${s.rh} % RH` : "", boardText(s)].filter(Boolean).join(" · ");
+    setText("temp", `${c.toFixed(0)} °C`, c >= 50 ? "bad" : c >= 40 ? "warn" : "ok");
+    $("tempSub").textContent = [s.rh != null ? `${s.rh} % RH` : "", s.boardC != null ? `board ${Number(s.boardC).toFixed(0)} °C${s.heat && s.heat !== "ok" ? ` (${s.heat})` : ""}` : ""].filter(Boolean).join(" · ");
   } else {
     $("tempLabel").textContent = "Board temp";
-    setText("temp", s.boardC != null ? `${Number(s.boardC).toFixed(0)} °C` : "–", HEAT_CLS[s.heat]);
-    $("tempSub").textContent = "no cabin sensor fitted" + (s.heat && s.heat !== "ok" ? ` · board ${s.heat}` : "");
-  }
-  if (s.battMv != null) {
-    const v = s.battMv / 1000;
-    setText("batt", `${v.toFixed(2)} V`, v > 3.7 ? "ok" : v > 3.5 ? "warn" : "bad");
-    const crate = s.crate != null ? Number(s.crate) : null;
-    $("battSub").textContent = [
-      s.battPct != null ? `${Math.round(s.battPct)} %` : "",
-      s.extPower ? (crate > 0.5 ? `charging +${crate.toFixed(1)} %/h` : "on external power") : crate != null && crate < -0.5 ? `${crate.toFixed(1)} %/h` : "",
-    ].filter(Boolean).join(" · ");
+    setText("temp", s.boardC != null ? `${Number(s.boardC).toFixed(0)} °C` : "–", { hot: "warn", critical: "bad" }[s.heat] || "ok");
+    $("tempSub").textContent = "no cabin sensor fitted";
   }
   if (s.net === "wifi") {
     const r = s.wifiRssi ?? -100;
     setText("signal", "Wi-Fi", r >= -70 ? "ok" : r >= -80 ? "warn" : "bad");
-    $("signalSub").textContent = [s.wifiSsid, `${r} dBm`, `modem radio ${s.modemRadio || "?"}`].filter(Boolean).join(" · ");
+    $("signalSub").textContent = [s.wifiSsid, `${r} dBm`].filter(Boolean).join(" · ");
   } else {
     const csq = s.csq ?? 99;
     setText("signal", csq === 99 ? "none" : `${csq}/31`, csq >= 15 && csq !== 99 ? "ok" : csq >= 8 && csq !== 99 ? "warn" : "bad");
     $("signalSub").textContent = [s.plmn, (s.band || "").replace("EUTRAN-", ""), s.rsrp ? `${s.rsrp} dBm` : ""].filter(Boolean).join(" · ");
   }
-  statusPos = s.lat != null ? { ll: [s.lat, s.lon], src: s.posSrc === "parked" ? "parked" : "gps" } : null;
   if (s.lat != null && s.posSrc !== "parked") {
-    const fresh = (s.fixAgeS ?? 9999) < 600;
-    setText("gps", fresh ? "fix" : "stale", fresh ? "ok" : "warn");
-    $("gpsSub").textContent = `${s.sats ?? "?"} sats · HDOP ${s.hdop ?? "?"} · fix ${s.fixAgeS ?? "?"} s old`;
+    const fixMs = fixTimeMs(s);
+    const ageS = fixMs ? (Date.now() - fixMs) / 1000 : 1e9;
+    setText("gps", ageS < 600 ? "Fix" : ageS < OLD_FIX_S ? "Recent" : "Old fix", ageS < OLD_FIX_S ? "ok" : "warn");
+    $("gpsSub").textContent = `${fixMs ? ago(fixMs) : "?"} · ${s.sats ?? "?"} sats`;
   } else {
-    setText("gps", "no fix", "warn");
-    $("gpsSub").textContent = s.lat != null ? "map shows the saved parked spot" : "";
+    // Parked with a saved spot is normal (no fix needed while it hasn't moved).
+    setText("gps", s.posSrc === "parked" ? "Parked spot" : "No fix", s.posSrc === "parked" ? "ok" : "warn");
+    $("gpsSub").textContent = s.posSrc === "parked" ? "no fix needed while still" : "";
   }
-  updateCar();
   if (s.dataKB != null) {
-    $("data").textContent = s.dataKB >= 1024 ? `${(s.dataKB / 1024).toFixed(1)} MB` : `${s.dataKB} KB`;
+    const mb = s.dataKB / 1024;
+    setText("data", mb >= 1 ? `${mb.toFixed(1)} MB` : `${s.dataKB} KB`, mb > PLAN_MB * 0.9 ? "bad" : mb > PLAN_MB * 0.7 ? "warn" : "ok");
   }
-  $("dataSub").textContent = (s.wifiKB ? `+ ${s.wifiKB >= 1024 ? (s.wifiKB / 1024).toFixed(1) + " MB" : s.wifiKB + " KB"} on Wi-Fi · ` : "") +
-    (s.dataSince ? `since ${new Date(s.dataSince * 1000).toLocaleDateString()}` : "since power-on");
-  if (s.logLevel) $("logLevel").value = s.logLevel;
-  renderSettings();
-  renderOta();
+  $("dataSub").textContent = (s.dataSince ? `since ${new Date(s.dataSince * 1000).toLocaleDateString()}` : "since power-on") +
+    ` · plan ${PLAN_MB} MB/month`;
+  sortTiles();
+}
+
+// Tiles that aren't green go first (red, then amber), otherwise in their usual order.
+function sortTiles() {
+  const box = $("tiles");
+  const rank = (t) => {
+    const v = t.querySelector(".value");
+    return v.classList.contains("bad") ? 0 : v.classList.contains("warn") ? 1 : 2;
+  };
+  const tiles = [...box.children];
+  for (const t of tiles) {
+    const r = rank(t);
+    t.classList.toggle("s-bad", r === 0);
+    t.classList.toggle("s-warn", r === 1);
+    t.classList.toggle("s-ok", r === 2 && t.querySelector(".value").classList.contains("ok"));
+  }
+  const sorted = [...tiles].sort((a, b) => rank(a) - rank(b) || a.dataset.i - b.dataset.i);
+  if (sorted.some((t, i) => t !== tiles[i])) box.replaceChildren(...sorted);
+}
+
+// --- Battery chart, last 7 days ----------------------------------------------------
+const SVG = "http://www.w3.org/2000/svg";
+function svgEl(tag, attrs, text) {
+  const e = document.createElementNS(SVG, tag);
+  for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+function renderBatteryChart() {
+  const svg = $("battChart");
+  svg.replaceChildren();
+  const W = 640, H = 170, L0 = 40, R0 = 8, T0 = 12, B0 = 22;
+  const t1 = nowS(), t0 = t1 - HISTORY_DAYS * DAY_S;
+  const all = points.filter((p) => p.battMv != null && p.t >= t0);
+  const rows = hourlyRestingMv(all);
+  if (rows.length < 2) {
+    svg.append(svgEl("text", { x: W / 2, y: H / 2, "text-anchor": "middle" }, "Not enough history yet"));
+    return;
+  }
+  const val = (p) => p.mv;
+  let lo = Math.min(...rows.map(val)), hi = Math.max(...rows.map(val));
+  lo = Math.max(3200, Math.floor((lo - 30) / 50) * 50);
+  hi = Math.min(4350, Math.ceil((hi + 30) / 50) * 50);
+  if (hi - lo < 200) hi = lo + 200;
+  const x = (t) => L0 + ((t - t0) / (t1 - t0)) * (W - L0 - R0);
+  const y = (mv) => T0 + (1 - (mv - lo) / (hi - lo)) * (H - T0 - B0);
+
+  // Grid: days and every 100-200 mV.
+  const step = hi - lo > 600 ? 200 : 100;
+  for (let mv = Math.ceil(lo / step) * step; mv <= hi; mv += step) {
+    svg.append(svgEl("line", { x1: L0, x2: W - R0, y1: y(mv), y2: y(mv), class: "grid" }));
+    svg.append(svgEl("text", { x: L0 - 4, y: y(mv) + 4, "text-anchor": "end" }, (mv / 1000).toFixed(1)));
+  }
+  const midnight = new Date(t0 * 1000);
+  midnight.setHours(24, 0, 0, 0);
+  for (let t = midnight / 1000; t < t1; t += DAY_S) {
+    svg.append(svgEl("line", { x1: x(t), x2: x(t), y1: T0, y2: H - B0, class: "grid" }));
+    svg.append(svgEl("text", { x: x(t + DAY_S / 2), y: H - 6, "text-anchor": "middle" }, dayFmt(t + 3600)));
+  }
+
+  // Charging (estimated): the resting voltage rose by more than 25 mV in an hour or two, or it's
+  // held at full on power.
+  for (let i = 1; i < rows.length; i++) {
+    const a = rows[i - 1], b = rows[i];
+    if (b.t - a.t > 3 * 3600) continue;
+    if (val(b) - val(a) > 25 || (val(a) >= 4200 && val(b) >= 4200)) {
+      svg.append(svgEl("rect", { x: x(a.t), y: T0, width: Math.max(1, x(b.t) - x(a.t)), height: H - T0 - B0, class: "charging" }));
+    }
+  }
+  // Moving: ticks along the top.
+  for (const p of all) {
+    if (MOVING.has(p.mode)) svg.append(svgEl("rect", { x: x(p.t) - 1, y: T0 - 10, width: 2, height: 7, class: "moving" }));
+  }
+  // Voltage line, broken where there's no data for over 3 h.
+  let d = "";
+  rows.forEach((p, i) => {
+    const gap = i === 0 || p.t - rows[i - 1].t > 3 * 3600;
+    d += `${gap ? "M" : "L"}${x(p.t).toFixed(1)},${y(val(p)).toFixed(1)} `;
+  });
+  svg.append(svgEl("path", { d, class: "line" }));
+}
+
+// --- What happened: trips and alerts by day ------------------------------------------
+function renderTimeline() {
+  const items = [
+    ...trips.map((trip, i) => ({ t: trip.start, kind: "trip", i })),
+    ...alerts.map(([key, a]) => ({ t: parseInt(key, 10), kind: "alert", a })),
+  ].sort((a, b) => b.t - a.t);
+  const box = $("timeline");
+  box.replaceChildren();
+  if (!items.length) {
+    box.innerHTML = `<p class="muted" style="margin:0">No trips or alerts in the last ${HISTORY_DAYS} days.</p>`;
+    return;
+  }
+  let day = null, ul = null;
+  for (const it of items) {
+    const dl = dayLabel(it.t);
+    if (dl !== day) {
+      day = dl;
+      const h = document.createElement("div");
+      h.className = "day";
+      h.textContent = dl;
+      ul = document.createElement("ul");
+      ul.className = "events";
+      box.append(h, ul);
+    }
+    const li = document.createElement("li");
+    const t = document.createElement("span");
+    t.className = "t";
+    t.textContent = timeFmt(it.t);
+    const what = document.createElement("span");
+    what.className = "what";
+    if (it.kind === "trip") {
+      const trip = trips[it.i];
+      li.className = "event trip" + (selectedTrip === it.i ? " selected" : "");
+      const mins = Math.max(1, Math.round((trip.end - trip.start) / 60));
+      what.innerHTML = `<span class="swatch" style="background:${trip.colour}"></span>`;
+      what.append(`Trip ${trip.km.toFixed(1)} km, ${mins} min`);
+      const end = document.createElement("span");
+      end.className = "muted";
+      end.textContent = ` · until ${timeFmt(trip.end)}`;
+      what.append(end);
+      li.onclick = () => selectTrip(selectedTrip === it.i ? null : it.i);
+      li.title = "Show this trip on the map";
+    } else {
+      li.className = "event alert";
+      what.textContent = alertText(it.a);
+      if (it.a.lat != null) {
+        const link = document.createElement("a");
+        link.href = `https://www.openstreetmap.org/?mlat=${it.a.lat}&mlon=${it.a.lon}#map=17/${it.a.lat}/${it.a.lon}`;
+        link.target = "_blank";
+        link.rel = "noopener";
+        link.textContent = " map";
+        what.append(link);
+      }
+    }
+    li.append(t, what);
+    ul.append(li);
+  }
 }
 
 // --- Settings ------------------------------------------------------------------
@@ -440,10 +611,6 @@ const IGN_FROM_OLD = { auto: "auto", driving: "on", parked: "off" };
 
 function ignitionSetting() {
   return config?.ignition ?? IGN_FROM_OLD[status?.override] ?? "auto";
-}
-
-function cmdWaiting() {
-  return lastCmd && !(lastAck && lastAck.seq === lastCmd.seq) ? lastCmd : null;
 }
 
 // Settings sent but not yet applied by the device.
@@ -467,7 +634,7 @@ function renderSettings() {
   const waiting = Object.keys(pend).filter((k) => fmt[k]).map((k) => fmt[k](pend[k]));
   $("settingsState").textContent = waiting.length
     ? `Waiting for the device: ${waiting.join(", ")}.`
-    : config ? `Settings revision ${config.rev}${config.ts ? `, confirmed ${ago(config.ts)}` : ""}.` : "";
+    : config ? `Device settings revision ${config.rev}${config.ts ? `, confirmed ${ago(config.ts)}` : ""}.` : "";
 }
 
 function sendSetting(key, value) {
@@ -479,180 +646,150 @@ function sendSetting(key, value) {
   sendCommand("config", { cfgRev: config.rev ?? 0, config: { ...pendingSettings(), [key]: value } });
 }
 
-function renderCmd() {
-  renderSettings();
-  if (!lastCmd) { $("cmdState").textContent = ""; return; }
-  if (lastAck && lastAck.seq === lastCmd.seq) {
-    $("cmdState").innerHTML = "";
-    const span = document.createElement("span");
-    span.className = lastAck.result.startsWith("refused") ? "warn" : "ok";
-    span.textContent = `“${lastCmd.action}” → ${lastAck.result}`;
-    const took = lastCmd.issuedAt && lastAck.ts ? `, took ${Math.max(0, Math.round((lastAck.ts - lastCmd.issuedAt) / 1000))} s` : "";
-    $("cmdState").append(span, document.createTextNode(` (${ago(lastAck.ts)}${took}${lastAck.via ? ` via ${lastAck.via}` : ""})`));
-  } else {
-    $("cmdState").textContent = (isMoving(status?.mode) && status?.stream) || status?.live
-      ? `“${lastCmd.action}” sent; waiting for the device…`
-      : `“${lastCmd.action}” queued; the device picks it up at its next check-in.`;
+function renderUi() {
+  if (document.activeElement !== $("cellName")) $("cellName").value = ui.cellName ?? "";
+  if (document.activeElement !== $("cellMah")) $("cellMah").value = ui.cellMah ?? DEFAULT_CELL_MAH;
+  if (document.activeElement !== $("keepDays")) $("keepDays").value = String(ui.keepDays ?? 0);
+  if (!$("pruneState").dataset.busy) {
+    $("pruneState").textContent = ui.keepDays ? `History older than ${ui.keepDays} days is deleted when the page opens.` : "History is kept forever.";
   }
 }
 
-const ALERT_LABELS = {
-  moved: "Car moved while parked", moved_gps: "Car moved (GPS)", lowbatt: "Device battery low",
-  shutdown: "Device shut down (battery flat)", hot: "Cabin hot", board_hot: "Device overheating",
-  moved_wifi: "Car moved (home Wi-Fi lost)", crashed: "Device crashed and restarted",
-  ota_rolled_back: "Firmware update rolled back",
+async function saveUi(patch) {
+  try {
+    await update(ref(db, `${carPath}/ui`), patch);
+  } catch (e) {
+    alert(`Couldn't save: ${e.message}`);
+  }
+}
+
+// Deletes history rows older than keepDays, a batch at a time. Runs once per page load.
+let pruned = false;
+async function pruneHistory(keepDays) {
+  if (pruned || !keepDays) return;
+  pruned = true;
+  const el = $("pruneState");
+  const cutoff = String(nowS() - keepDays * DAY_S);
+  let total = 0;
+  try {
+    for (let batch = 0; batch < 20; batch++) {
+      const snap = await get(query(ref(db, `${carPath}/history`), orderByKey(), endAt(cutoff), limitToFirst(500)));
+      if (!snap.exists()) break;
+      const del = {};
+      snap.forEach((c) => { del[c.key] = null; });
+      const n = Object.keys(del).length;
+      el.dataset.busy = "1";
+      el.textContent = `Deleting history older than ${keepDays} days… ${total + n} rows`;
+      await update(ref(db, `${carPath}/history`), del);
+      total += n;
+      if (n < 500) break;
+    }
+    delete el.dataset.busy;
+    el.textContent = `History older than ${keepDays} days is deleted when the page opens` +
+      (total ? ` (removed ${total} rows just now).` : ".");
+  } catch (e) {
+    delete el.dataset.busy;
+    el.textContent = `Couldn't delete old history: ${e.message}`;
+  }
+}
+
+// --- Notifications while the page is open --------------------------------------------
+const NOTIFY_KEY = `notify-${carId}`;
+const openedS = nowS();
+const notified = new Set();
+
+function notifySupported() { return "Notification" in window; }
+function notifyOn() { return notifySupported() && localStorage.getItem(NOTIFY_KEY) === "1" && Notification.permission === "granted"; }
+
+function renderNotify() {
+  const el = $("notifyState");
+  $("notify").checked = notifyOn();
+  if (!notifySupported()) { $("notify").disabled = true; el.textContent = "This browser can't show notifications."; return; }
+  if (Notification.permission === "denied") { el.textContent = "Notifications are blocked for this site in the browser settings."; return; }
+  el.textContent = "Only while this page is open (or installed and running). Push alerts with the page closed come later.";
+}
+
+async function notifyNewAlerts() {
+  if (!notifyOn()) return;
+  const reg = await swReady;
+  for (const [key, a] of alerts) {
+    if (parseInt(key, 10) < openedS || notified.has(key)) continue;
+    notified.add(key);
+    const title = alertText(a);
+    const body = new Date(parseInt(key, 10) * 1000).toLocaleString();
+    if (reg) reg.showNotification(title, { body, tag: key, icon: "icon-192.png" });
+    else new Notification(title, { body, tag: key });
+  }
+}
+
+$("notify").onchange = async () => {
+  if ($("notify").checked) {
+    const p = await Notification.requestPermission();
+    localStorage.setItem(NOTIFY_KEY, p === "granted" ? "1" : "0");
+    // Don't replay alerts that came in before notifications were switched on.
+    for (const [key] of alerts) notified.add(key);
+  } else {
+    localStorage.setItem(NOTIFY_KEY, "0");
+  }
+  renderNotify();
 };
 
-let otaManifest = null;
-let otaStatus = null;
-function renderOta() {
-  const m = otaManifest;
-  const running = status?.fw;
-  const runLine = document.createElement("strong");
-  runLine.textContent = `Running: ${running || "?"}${status?.fwSlot ? ` (${status.fwSlot})` : ""}`
-    + (m && running ? (m.version === running ? ", up to date" : ", update available") : "");
-  $("otaInfo").replaceChildren(runLine, document.createElement("br"), m
-    ? `Published: ${m.version} (${Math.round(m.size / 1024)} KB${m.notes ? `, ${m.notes}` : ""})`
-    : "Nothing published. Publish with firmware/tools/ota_publish.py.");
-  $("otaBtn").disabled = !m || m.version === running;
-  $("otaBtn").textContent = m && m.version !== running ? `Update to ${m.version}` : "Update firmware";
-  const st = otaStatus?.state || status?.otaState;
-  $("otaState").textContent = st && st !== "idle"
-    ? `Update: ${st}${otaStatus?.ts ? ` (${ago(otaStatus.ts)})` : ""}` : "";
-}
-
-// Alert keys: "<epoch s>" or "<epoch s>_<n>". Newest first; same-second ones in order of n, last first.
-function newestFirst([a], [b]) {
-  const [as, an = "0"] = a.split("_"), [bs, bn = "0"] = b.split("_");
-  return +bs - +as || +bn - +an;
-}
-
-function renderAlerts(items) {
-  const ul = $("alerts");
-  ul.replaceChildren();
-  if (!items.length) {
-    const li = document.createElement("li");
-    li.className = "muted";
-    li.textContent = "None in the last 7 days.";
-    ul.append(li);
-    return;
-  }
-  for (const [key, a] of items) {
-    const li = document.createElement("li");
-    const RESETS = { 4: "panic", 5: "interrupt watchdog", 6: "task watchdog", 7: "watchdog", 9: "brownout" };
-    const detail = a.c == null ? ""
-      : a.type === "crashed" ? `: ${RESETS[Math.round(a.c)] || `reset ${a.c}`}`
-      : `: ${a.c} °C`;
-    const label = (ALERT_LABELS[a.type] || a.type) + detail;
-    li.textContent = `${label}, ${new Date(parseInt(key, 10) * 1000).toLocaleString()}`;
-    if (a.lat != null) {
-      const link = document.createElement("a");
-      link.href = `https://www.openstreetmap.org/?mlat=${a.lat}&mlon=${a.lon}#map=17/${a.lat}/${a.lon}`;
-      link.target = "_blank";
-      link.rel = "noopener";
-      link.textContent = " (map)";
-      li.append(link);
-    }
-    ul.append(li);
-  }
-}
-
-setInterval(renderLastSeen, 5000);
-
 // --- Data --------------------------------------------------------------------
-function listen(r, cb, onErr) {
-  onValue(r, cb, onErr);
-  listeners.push(r);
+function setHistory(rows) {
+  points = rows;
+  trips = splitTrips(rows);
+  trips.forEach((t, i) => { t.colour = TRIP_COLOURS[i % TRIP_COLOURS.length]; });
+  if (selectedTrip !== null && selectedTrip >= trips.length) selectedTrip = null;
+  renderMapTrips();
+  renderTripTable();
+  renderTimeline();
+  renderWhere();
+  renderTiles();
+  renderBatteryChart();
 }
 
-function startListening() {
-  const denied = () => {
-    $("app").hidden = true;
-    $("noAccess").hidden = false;
-  };
-  listen(ref(db, `${carPath}/status`), (snap) => {
-    $("noAccess").hidden = true;
-    if ($("app").hidden) {
-      $("app").hidden = false;
-      map.invalidateSize();  // the map was laid out while hidden
-    }
-    status = snap.val();
-    renderStatus();
-  }, denied);
-  listen(ref(db, `${carPath}/cmd`), (snap) => { lastCmd = snap.val(); renderCmd(); });
-  listen(ref(db, `${carPath}/ack`), (snap) => { lastAck = snap.val(); renderCmd(); });
-  listen(ref(db, `${carPath}/config`), (snap) => { config = snap.val(); renderStatus(); });
-  listen(ref(db, `${carPath}/log`), (snap) => {
-    const l = snap.val();
-    $("logOut").hidden = !l;
-    $("logMeta").textContent = l?.ts ? `Log from ${new Date(l.ts).toLocaleString()} (${l.reason}, ${l.fw}, level ${l.level}):` : "";
-    if (l) {
-      $("logOut").textContent = l.text || "(empty)";
-      $("logOut").scrollTop = $("logOut").scrollHeight;
-    }
-  });
-  listen(ref(db, `${carPath}/wifiscan`), (snap) => {
-    const w = snap.val();
-    $("wifiOut").hidden = !w;
-    $("wifiMeta").textContent = w?.ts ? `Scan from ${new Date(w.ts).toLocaleString()}:` : "";
-    if (w) {
-      $("wifiOut").textContent = (w.nets || []).map((n) =>
-        `${String(n.rssi).padStart(4)} dBm  ch ${String(n.ch).padStart(2)}  ${n.known ? "★ " : "  "}${n.ssid}`).join("\n") || "(no networks)";
-    }
-  });
-  listen(ref(db, `${carPath}/otaStatus`), (snap) => { otaStatus = snap.val(); renderOta(); });
-  listen(ref(db, `ota/${carId}/manifest`), (snap) => { otaManifest = snap.val(); renderOta(); }, () => {});
-  listen(ref(db, `${carPath}/diag`), (snap) => {
-    const d = snap.val();
-    $("diagOut").hidden = !d;
-    $("diagMeta").textContent = d?.ts ? `Diagnostics from ${new Date(d.ts).toLocaleString()}:` : "";
-    if (d) $("diagOut").textContent = JSON.stringify(d, null, 2);
+function renderAll() {
+  renderFakeBanner(status);
+  renderWhere();
+  renderTiles();
+  renderSettings();
+  renderCmdState(status);
+}
+
+function start() {
+  onStatus((s) => { status = s; renderAll(); }, () => map.invalidateSize());
+  watchCommands(() => { renderSettings(); renderCmdState(status); });
+  listen(ref(db, `${carPath}/config`), (snap) => { config = snap.val(); renderAll(); });
+  listen(ref(db, `${carPath}/ui`), (snap) => {
+    ui = snap.val() || {};
+    renderUi();
+    renderTiles();
+    pruneHistory(Number(ui.keepDays) || 0);
   });
 
-  const since = String(Math.floor(Date.now() / 1000) - 24 * 3600);
+  const since = String(nowS() - HISTORY_DAYS * DAY_S);
   listen(query(ref(db, `${carPath}/history`), orderByKey(), startAt(since)), (snap) => {
-    const pts = [];
+    const rows = [];
     snap.forEach((c) => {
       const v = c.val();
-      pts.push({
+      rows.push({
         t: parseInt(c.key, 10), lat: v.lat ?? null, lon: v.lon ?? null, mode: v.mode,
         battMv: v.battMv ?? null, battRestMv: v.battRestMv ?? null, battPct: v.battPct ?? null, cabinC: v.cabinC ?? null,
         kmh: v.kmh ?? null, awakeS: v.awakeS ?? null, est: !!v.est, stale: !!v.stale,
       });
     });
-    setHistory(pts);
+    setHistory(rows);
   });
 
-  const weekAgo = String(Math.floor(Date.now() / 1000) - 7 * 24 * 3600);
-  listen(query(ref(db, `${carPath}/alerts`), orderByKey(), startAt(weekAgo)), (snap) => {
+  listen(query(ref(db, `${carPath}/alerts`), orderByKey(), startAt(since)), (snap) => {
     const items = [];
     snap.forEach((c) => { items.push([c.key, c.val()]); });
     // Keys are epoch seconds, with "_1" etc. added when two alerts share a second. Firebase sorts
     // those text keys after every number (and past startAt), so sort and filter by the number.
-    const since = +weekAgo;
-    renderAlerts(items.filter(([k]) => parseInt(k, 10) >= since).sort(newestFirst));
+    alerts = items.filter(([k]) => parseInt(k, 10) >= +since).sort(newestFirst);
+    renderTimeline();
+    notifyNewAlerts();
   });
-}
-
-function stopListening() {
-  listeners.forEach((r) => off(r));
-  listeners = [];
-}
-
-// The device runs one command per check-in while parked; a new one replaces any still waiting.
-// (Settings merge instead; see sendSetting.)
-async function sendCommand(action, extra = {}) {
-  const w = cmdWaiting();
-  if (w && !(w.action === "config" && action === "config") &&
-      !confirm(`“${w.action}” hasn't reached the device yet. Replace it with “${action}”?`)) return;
-  // seq must keep rising even if this phone's clock is behind the device's last command.
-  const seq = Math.max(Date.now(), (lastCmd?.seq ?? 0) + 1, (lastAck?.seq ?? 0) + 1);
-  const cmd = { seq, action, issuedAt: serverTimestamp(), ...extra };
-  try {
-    await set(ref(db, `${carPath}/cmd`), cmd);
-  } catch (e) {
-    $("cmdState").textContent = `Couldn't queue command: ${e.message}`;
-  }
 }
 
 $("allTrips").onclick = () => selectTrip(null);
@@ -662,63 +799,18 @@ $("locate").onclick = () => sendCommand("locate");
 $("setInterval").onclick = () => sendSetting("intervalS", Number($("interval").value));
 $("setMode").onclick = () => sendSetting("ignition", $("modeSel").value);
 $("setHotAlert").onclick = () => sendSetting("hotAlertC", Number($("hotAlert").value));
-$("diagBtn").onclick = () => sendCommand("diag");
-$("rebootBtn").onclick = () => confirm("Reboot the device at its next check-in?") && sendCommand("reboot");
-$("fakeMoveBtn").onclick = () => sendCommand("fakemove");
-$("resetDataBtn").onclick = () => confirm("Reset the data-used counter to zero?") && sendCommand("resetdata");
-$("setFakeBatt").onclick = () => sendCommand("fakebatt", { value: Number($("fakeBatt").value) });
-$("setFakeBoard").onclick = () => sendCommand("fakeboard", { value: Number($("fakeBoard").value) });
-$("logBtn").onclick = () => sendCommand("log");
-$("setLogLevel").onclick = () => sendCommand("loglevel", { value: $("logLevel").value });
-$("crashBtn").onclick = () => confirm("Crash the device on purpose?") && sendCommand("crash");
-$("debugOn").onclick = () => sendCommand("debug", { value: "on" });
-$("debugOff").onclick = () => sendCommand("debug", { value: "off" });
-
-// Debug mode (firmware 0.11+): the test tools only work while it's on; it ends by itself after 60 min.
-function renderDebug() {
-  const until = status?.debugUntil ? status.debugUntil * 1000 : 0;
-  const on = until > Date.now();
-  $("debugState").textContent = on
-    ? `Debug mode on until ${new Date(until).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}. Test tools are enabled and the log is detailed.`
-    : "Debug mode is off. Turn it on to use the test tools; it switches itself off after 60 minutes.";
-  if (on && status?.live) {
-    $("debugState").textContent += " Live: the device stays awake on Wi-Fi between check-ins, so commands arrive within seconds.";
-  } else if (on && status?.liveWhy) {
-    $("debugState").textContent += ` Not live (${status.liveWhy})` +
-      (status.extPower ? "; check-ins are faster while on external power." : ". Live needs external power, battery over 90 % and Wi-Fi.");
-  }
-  $("debugState").className = on ? "warn" : "muted";
-  $("debugOn").hidden = on;
-  $("debugOff").hidden = !on;
-  for (const id of ["fakeMoveBtn", "setFakeBatt", "setFakeBoard", "crashBtn"]) $(id).disabled = !on;
-}
-$("wifiScanBtn").onclick = () => sendCommand("wifiscan");
-$("otaBtn").onclick = () => {
-  const m = otaManifest;
-  if (!m) return;
-  const cell = $("otaCell").checked;
-  const cost = Math.round(m.size * 4 / 3 / 1024) + 20;
-  const msg = cell
-    ? `Update to ${m.version}? If the device isn't on Wi-Fi this uses about ${cost} KB of mobile data.`
-    : `Update to ${m.version}? The device installs it at its next check-in on Wi-Fi.`;
-  if (confirm(msg)) sendCommand("ota", { value: m.version, cell });
+$("setCell").onclick = () => {
+  const mah = Math.round(Number($("cellMah").value));
+  if (!(mah >= 100 && mah <= 10000)) { alert("Capacity: 100 to 10000 mAh."); return; }
+  saveUi({ cellMah: mah, cellName: $("cellName").value.trim().slice(0, 40) });
+};
+$("setKeepDays").onclick = () => {
+  const days = Number($("keepDays").value);
+  if (days && !confirm(`Delete history older than ${days} days, now and whenever the page opens? Deleted history can't be recovered.`)) return;
+  pruned = false;
+  saveUi({ keepDays: days });
 };
 
-// --- Auth --------------------------------------------------------------------
-$("signIn").onclick = () => signInWithPopup(auth, new GoogleAuthProvider()).catch((e) => alert(e.message));
-$("signOut").onclick = () => signOut(auth);
-document.querySelectorAll(".carId").forEach((el) => (el.textContent = carId));
-$("carName").textContent = carId;
-
-onAuthStateChanged(auth, (user) => {
-  stopListening();
-  $("signedOut").hidden = !!user;
-  $("signOut").hidden = !user;
-  $("who").textContent = user ? user.email : "";
-  $("app").hidden = true;
-  $("noAccess").hidden = true;
-  if (user) {
-    $("myUid").textContent = user.uid;
-    startListening();
-  }
-});
+setInterval(() => { renderLastSeen(); renderWhere(); }, 15000);
+renderNotify();
+initAuth(start);
