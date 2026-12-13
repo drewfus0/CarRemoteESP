@@ -2,7 +2,7 @@
 
 A telematics and remote lock/unlock unit for a 2011 Honda CR-Z, built on a **Waveshare ESP32-S3-SIM7670G-4G** board (ESP32-S3R8 + SIM7670G Cat-1 modem + GNSS) with a Lemon Mobile IoT SIM. It reports position, cabin temperature and battery to **Firebase Realtime Database**, and a static web page (Firebase Hosting, `carremote-crz.web.app`) shows it on a map and sends commands. Lock/unlock will work by pressing the buttons of a spare Honda remote (transponder removed) through PhotoMOS relays, and only with commands signed in the browser.
 
-**Current firmware:** `phase2.5-0.21` in the code (0.20 plus more values in history rows); `phase2.5-0.20` published for OTA; the board still runs `phase2.5-0.19` until the battery run ends (see `firmware/src/app/config.h`). **Current phase:** finishing Phase 2 (power) and 2.5 (improvements); Phase 3 (fob) is next.
+**Current firmware:** `phase2.5-0.21` (0.20 plus more values in history rows), published for OTA 2026-12-14; the board still runs `phase2.5-0.19` until the battery run ends (see `firmware/src/app/config.h`). **Current phase:** finishing Phase 2 (power) and 2.5 (improvements); Phase 3 (fob) is next.
 
 ## Repository layout
 
@@ -73,7 +73,7 @@ Board setup for low sleep current: DIP switches **CAM, HUB, 4G off; USB on**, ca
 The direction is set by [docs/NOTES.md](docs/NOTES.md) (2026-12-07 notes and the reviews under them). Tags: **FW** firmware, **WEB** website, **HW** hardware, **CAR** work or measurement in the car.
 
 **Suggested order**
-1. Finish the battery run, then install and test 0.20 (false motion wakes, back-off); power figures everything else depends on.
+1. Finish the battery run, then install 0.21 (includes 0.20) and test 0.20's changes (false motion wakes, back-off); power figures everything else depends on.
 2. Website W1 + W1b (no firmware needed to start).
 3. Position model and hourly GPS (P1–P5) with website W2.
 4. Socket power and voltage sense (C), then the in-car trial.
@@ -83,7 +83,7 @@ The direction is set by [docs/NOTES.md](docs/NOTES.md) (2026-12-07 notes and the
 **0. Now: battery and power**
 - [ ] Finish the 2000 mAh cell run to shutdown (~2026-12-16/18; 727 mAh used by 12-13, ~2100 mAh by the gauge) for a measured usable capacity; write it up in PHASE2.md.
 - [x] **FW** False motion wakes, back-off after failed check-ins, no `moved_wifi` from "no network" alone: built in 0.20 (above).
-- [ ] Install 0.20 by OTA after the run ends and run its bench tests (PHASE2.md): router off for 3 check-ins → no `moved_wifi`, backed-off retries, `net: failed` rows; desk tap not confirmed; 15 s shake confirmed with no alert at home; short drive raises `moved` within a couple of minutes.
+- [ ] Install 0.21 (includes 0.20) by OTA after the run ends and run its bench tests (PHASE2.md): router off for 3 check-ins → no `moved_wifi`, backed-off retries, `net: failed` rows; desk tap not confirmed; 15 s shake confirmed with no alert at home; short drive raises `moved` within a couple of minutes.
 - [ ] **HW** Decide the cell for the car (tested 2000 mAh now; Molicel P28A or another genuine 3000 mAh for ~12.8 days).
 - [ ] **HW** 470–1000 µF low-ESR capacitor across BAT; shorter, thicker leads on the PPK2 rig.
 - [ ] 7-day battery run without the PPK2.
@@ -117,7 +117,7 @@ The direction is set by [docs/NOTES.md](docs/NOTES.md) (2026-12-07 notes and the
 **D. Website (NOTES "website revision")**
 - [x] W1 **WEB** New layout (where / is it OK / what happened / do / settings); Debug panel to `debug.html`; battery days-left and 7-day chart; history pruning (setting, off by default); installable page; several owner accounts. *Built 2026-12-13, not deployed yet.*
 - [x] W1b **WEB** `graph.html` with a shared `fields.js` (labels, units, formats) used by the graph, trip CSV and `data.html`; ranges in the URL; bands for moving/charging/low battery/no data; alert markers; CSV of what's shown. *Built 2026-12-13.*
-- [x] W1b **FW** `phase2.5-0.21`: `boardC`, `rh`, `wifiRssi`, `csq`, `crate`, `dataKB` on each report's history row. *Built 2026-12-13, not published or installed.* Rows from failed check-ins (sent later) don't carry them: the RTC buffer has no room (120 points; adding them overflowed RTC memory by 1.2 KB).
+- [x] W1b **FW** `phase2.5-0.21`: `boardC`, `rh`, `wifiRssi`, `csq`, `crate`, `dataKB` on each report's history row. *Published for OTA 2026-12-14 (replaces 0.20), not installed yet.* Rows from failed check-ins (sent later) don't carry them: the RTC buffer has no room (120 points; adding them overflowed RTC memory by 1.2 KB).
 - [ ] W2 **WEB** Marker from `status/lastFix` with age and quality; source icons (GPS + accuracy circle, home, cell-area circle); hourly GPS strip (needs P1–P3).
 - [ ] W3 **WEB** Trip list from `/trips`, 1 Hz track on demand with speed shading, live follow while moving, day picker (needs P6–P8).
 - [ ] W4 **WEB** Alerts in one timeline with acknowledge; push settings (needs E1).

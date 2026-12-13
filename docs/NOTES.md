@@ -264,3 +264,4 @@ Yes, its own page. Graphs need width and a few controls, and they'd crowd the ma
 - **Main page:** tile labels link to the matching graph; "Open in graphs" on the battery chart.
 - **Firmware 0.21:** the six values on each report's own history row (~70 bytes a row: ~10 KB/day parked, ~4 KB per driving hour). Not on rows from failed check-ins sent later: storing them in the RTC buffer overflowed RTC memory by 1.2 KB.
 - **Checked:** against a local copy of this week's data with a mocked Firebase (sample 0.21 values added): 7-day and 30-day views, zoom, URL, data page table, main page links; no console errors. Firmware builds; not run on the board.
+- **Released 2026-12-14:** site and rules deployed; 0.21 published for OTA (replaces 0.20; board still on 0.19 until the battery run ends).
