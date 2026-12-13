@@ -28,7 +28,7 @@ import re
 import threading
 import time
 from array import array
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -57,6 +57,8 @@ LIVE_S = 30              # a file written within this many seconds is live
 INDEX_WRITE_S = 600      # the live file's index is saved at most this often (SD card wear)
 CACHE_RUNS = 2           # parsed runs kept in memory besides the live one (35 h is ~25 MB)
 SCAN_S = 60
+AUTH_FAILS = 20          # wrong passwords allowed per AUTH_WINDOW_S (from everyone: behind Caddy and
+AUTH_WINDOW_S = 60       # playit every client is 127.0.0.1), then all logins wait out the window
 HERE = os.path.dirname(os.path.abspath(__file__))
 NAME_RE = re.compile(r"^[\w.-]+\.csv$")
 STAMP_RE = re.compile(r"^(\d{8})-(\d{6})-?(.*)\.csv$")
@@ -109,8 +111,8 @@ class Run:
         self.ri_low = array("b")
         self.minutes = []
         self.last_wall = ""
-        self._day = 0.0
-        self._last_tod = None
+        self._day = 0.0          # day rollovers seen so far (old time-of-day-only files)
+        self._hh = None          # hour of the previous row's wall time
 
     def refresh(self):
         with self.lock:
@@ -142,6 +144,7 @@ class Run:
         minutes = self.minutes
         rec = minutes[-1] if minutes else None
         last_wall = None
+        hh, day = self._hh, self._day
         for line in it:
             p = line.split(",")
             if len(p) < 4:
@@ -151,6 +154,17 @@ class Run:
             except ValueError:
                 continue
             last_wall = p[1]
+            # Day rollovers, row by row, for old files (time of day only) that can't be dated
+            # another way. Only the hour is compared, and only when it changes; new-format rows
+            # start with the year, so this costs nothing for them.
+            if last_wall[:2] != hh:
+                if hh is not None and "T" not in last_wall:
+                    try:
+                        if int(last_wall[:2]) < int(hh) - 12:
+                            day += 86400
+                    except ValueError:
+                        pass
+                hh = last_wall[:2]
             t(tv); mean(mv); mx(xv)
             k = int(tv // 60)
             if rec is None or rec[0] != k:
@@ -180,13 +194,8 @@ class Run:
                 e[1] += mv
                 if xv > e[2]:
                     e[2] = xv
+        self._hh, self._day = hh, day
         if last_wall is not None:
-            # Day rollovers, for old files (time of day only) that can't be dated another way.
-            tod = wall_secs(last_wall)
-            if self._last_tod is not None and tod < self._last_tod - 43200:
-                self._day += 86400
-            if not math.isnan(tod):
-                self._last_tod = tod
             self.last_wall = last_wall
 
     def end_epoch(self):
@@ -350,6 +359,7 @@ class Store:
         self.lock = threading.Lock()
         self.index = {}
         self.written = {}
+        self.written_size = {}   # size of the file each saved index was made from
         for fn in os.listdir(self.idx_dir):
             if fn.endswith(".json"):
                 try:
@@ -359,6 +369,7 @@ class Store:
                         for r in e["minutes"]:
                             r[9] = {int(c): v for c, v in r[9].items()}
                         self.index[e["name"]] = e
+                        self.written_size[e["name"]] = e["size"]
                 except (OSError, ValueError, KeyError):
                     pass
 
@@ -400,6 +411,7 @@ class Store:
                 json.dump(e, fh, separators=(",", ":"))
             os.replace(tmp, path)
             self.written[e["name"]] = time.time()
+            self.written_size[e["name"]] = e["size"]
         except OSError:
             pass
 
@@ -437,7 +449,11 @@ class Store:
             except OSError:
                 continue
             e = self.index.get(name)
-            if name == self.live_name or (e and e["size"] == st.st_size and e["mtime"] == st.st_mtime):
+            if name == self.live_name:
+                continue
+            if e and e["size"] == st.st_size and e["mtime"] == st.st_mtime:
+                if self.written_size.get(name) != e["size"]:
+                    self._write_index(e)    # a file that was live: save its final index
                 continue
             run = Run(path).refresh()
             if not run.t:
@@ -487,18 +503,39 @@ class Store:
         return ses
 
     # ---------- timeline ----------
+    def _window(self, files, t0, t1):
+        if t0 is None or t1 is None or t1 <= t0:
+            return self.sessions(files)[-1]["start"], max(f["end"] for f in files)
+        return t0, t1
+
+    def _overlapping(self, t0, t1, points=None):
+        """Names of the files a window needs as 100 ms rows (none if it uses the index)."""
+        files = self.files()
+        if not files:
+            return []
+        t0, t1 = self._window(files, t0, t1)
+        if points is not None and (t1 - t0) / max(points, 1) > RAW_MAX_BUCKET_S:
+            return []
+        return [f["name"] for f in files if f["end"] >= t0 and f["start"] <= t1]
+
+    def _load(self, names):
+        """Parse runs without holding scan_lock, so other requests aren't held up."""
+        return {n: self.get(n) for n in names}
+
     def timeline(self, t0, t1, points):
         with self.scan_lock:
             self.update_live()
-            return self._timeline(t0, t1, points)
+            names = self._overlapping(t0, t1, points)
+        runs = self._load(names)
+        with self.scan_lock:
+            return self._timeline(t0, t1, points, runs)
 
-    def _timeline(self, t0, t1, points):
+    def _timeline(self, t0, t1, points, runs=None):
         files = self.files()
         if not files:
             return {"rows": [], "files": [], "sessions": []}
         first, last = files[0]["start"], max(f["end"] for f in files)
-        if t0 is None or t1 is None or t1 <= t0:
-            t0, t1 = self.sessions(files)[-1]["start"], last
+        t0, t1 = self._window(files, t0, t1)
         span = t1 - t0
         bucket = span / max(points, 1)
         over = [f for f in files if f["end"] >= t0 and f["start"] <= t1]
@@ -510,7 +547,7 @@ class Store:
             floors = []
             entries = {}
             for fi, f in enumerate(over):
-                run = self.get(f["name"])
+                run = (runs or {}).get(f["name"]) or self.get(f["name"])
                 if run is None:
                     continue
                 a = run.anchor()
@@ -527,7 +564,8 @@ class Store:
             per = max(1, math.ceil(bucket / 60))
             for fi, f in enumerate(over):
                 a = f["anchor"]
-                k0, k1 = math.floor((t0 - a) / 60), math.ceil((t1 - a) / 60)
+                # Minutes whose midpoint is in the window, so edge minutes aren't counted whole.
+                k0, k1 = math.ceil((t0 - a - 30) / 60), math.ceil((t1 - a - 30) / 60) - 1
                 group = None
                 for r in f["minutes"]:
                     if r[0] < k0 or r[0] > k1:
@@ -628,14 +666,19 @@ class Store:
 
     def wakes(self, t0, t1):
         with self.scan_lock:
-            return self._wakes(t0, t1)
+            names = self._overlapping(t0, t1)
+        runs = self._load(names)
+        with self.scan_lock:
+            return self._wakes(t0, t1, runs)
 
-    def _wakes(self, t0, t1):
+    def _wakes(self, t0, t1, runs=None):
         out = []
         for f in self.files():
             if f["end"] < t0 or f["start"] > t1:
                 continue
-            run = self.get(f["name"])
+            run = (runs or {}).get(f["name"]) or self.get(f["name"])
+            if run is None:             # deleted since the last scan
+                continue
             a = run.anchor()
             i0, i1 = run.index_range(t0 - a, t1 - a)
             out += wakes_in(run, a, i0, i1)
@@ -672,7 +715,7 @@ class Store:
 
 def wakes_in(run, a, i0, i1):
     """Runs of bins above AWAKE_MA, merged across gaps under 2 s."""
-    out, cur, gap = [], None, 0.0
+    out, cur, gap, gap_sum = [], None, 0.0, 0.0
     t, mean, mx = run.t, run.mean, run.mx
     for i in range(i0, i1):
         m = mean[i]
@@ -680,15 +723,15 @@ def wakes_in(run, a, i0, i1):
             if cur is None:
                 cur = [i, i, 0.0, 0.0]
             cur[1] = i
-            cur[2] += m
+            cur[2] += m + gap_sum       # a dip inside the wake counts; the quiet after it doesn't
             cur[3] = max(cur[3], mx[i])
-            gap = 0.0
+            gap, gap_sum = 0.0, 0.0
         elif cur is not None:
             gap += BIN_S
-            cur[2] += m
+            gap_sum += m
             if gap >= 2:
                 out.append(cur)
-                cur, gap = None, 0.0
+                cur, gap, gap_sum = None, 0.0, 0.0
     if cur is not None:
         out.append(cur)
     res = []
@@ -702,6 +745,8 @@ def wakes_in(run, a, i0, i1):
 
 
 def make_handler(store, password, page_path):
+    fails, fail_lock = deque(), threading.Lock()
+
     class Handler(BaseHTTPRequestHandler):
         server_version = "ppk_web"
 
@@ -711,6 +756,19 @@ def make_handler(store, password, page_path):
         def _auth_ok(self):
             if not password:
                 return True
+            # Limit guessing: after AUTH_FAILS wrong passwords in AUTH_WINDOW_S, no password is
+            # checked until the window has passed (this locks the owner out too while it lasts).
+            now = time.time()
+            with fail_lock:
+                while fails and now - fails[0] > AUTH_WINDOW_S:
+                    fails.popleft()
+                locked = len(fails) >= AUTH_FAILS
+            if locked:
+                self.send_response(HTTPStatus.TOO_MANY_REQUESTS)
+                self.send_header("Retry-After", str(AUTH_WINDOW_S))
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return False
             h = self.headers.get("Authorization", "")
             if h.startswith("Basic "):
                 try:
@@ -719,6 +777,10 @@ def make_handler(store, password, page_path):
                         return True
                 except (ValueError, UnicodeDecodeError):
                     pass
+                with fail_lock:             # only a password that was given counts as a guess
+                    fails.append(now)
+                    n = len(fails)
+                print(f"auth: wrong password ({n} in {AUTH_WINDOW_S} s)", flush=True)
             self.send_response(HTTPStatus.UNAUTHORIZED)
             self.send_header("WWW-Authenticate", 'Basic realm="ppk"')
             self.send_header("Content-Length", "0")
@@ -768,7 +830,7 @@ def make_handler(store, password, page_path):
                         return self._json({"error": f"give t0 and t1 at most {WAKES_MAX_S // 3600} h apart"}, 400)
                     return self._json({"awake_ma": AWAKE_MA, "wakes": store.wakes(t0, t1)})
                 if u.path == "/api/csv":
-                    points = int(min(max(num("points") or 1200, 10), 200000))
+                    points = int(min(max(num("points") or 1200, 10), 5000))
                     tl = store.timeline(num("t0"), num("t1"), points)
                     buf = io.StringIO()
                     w = csv.writer(buf)

@@ -120,7 +120,7 @@ const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&l
 const laneColor = (key) => css("--l-" + key);
 
 const S = { runs: null, tl: null, view: null, mode: "session", sessionId: null, tab: "runs",
-            hoverI: -1, drag: null, busy: false, wakes: null, wakesKey: "" };
+            hoverI: -1, drag: null, busy: false, again: false, wakes: null, wakesKey: "" };
 
 // ---------- data ----------
 async function api(path) {
@@ -152,20 +152,27 @@ async function loadRuns() {
 function points() { return Math.min(4000, Math.max(300, Math.round($("cCur").clientWidth * 1.5))); }
 
 async function loadTimeline() {
-  if (S.busy) return;
+  // A call while a load is in flight is not dropped: the load runs again with the newest
+  // S.view, and the older response is discarded so it can't put the old view back.
+  if (S.busy) { S.again = true; return; }
   S.busy = true;
   $("status").textContent = "loading…";
   try {
-    if (!S.view && S.runs && S.runs.sessions.length) {
-      const s = S.runs.sessions[S.sessionId];
-      S.view = [s.start, s.end];
-    }
-    const q = new URLSearchParams({ points: points() });
-    if (S.view) { q.set("t0", S.view[0]); q.set("t1", S.view[1]); }
-    S.tl = await api("/api/timeline?" + q);
-    S.view = S.tl.view;
-    $("status").textContent = "";
-    render();
+    do {
+      S.again = false;
+      if (!S.view && S.runs && S.runs.sessions.length) {
+        const s = S.runs.sessions[S.sessionId];
+        S.view = [s.start, s.end];
+      }
+      const q = new URLSearchParams({ points: points() });
+      if (S.view) { q.set("t0", S.view[0]); q.set("t1", S.view[1]); }
+      const tl = await api("/api/timeline?" + q);
+      if (S.again) continue;
+      S.tl = tl;
+      S.view = tl.view;
+      $("status").textContent = "";
+      render();
+    } while (S.again);
   } catch (e) {
     $("status").innerHTML = `<span class="err">${esc(e.message)}</span>`;
   } finally { S.busy = false; }
