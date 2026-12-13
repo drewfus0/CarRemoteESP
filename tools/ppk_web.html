@@ -1,0 +1,583 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PPK2 power log</title>
+<style>
+:root {
+  color-scheme: light;
+  --bg: #f6f6f4; --surface-1: #ffffff; --border: #e3e3df; --grid: #ececea;
+  --text-primary: #191919; --text-secondary: #666666;
+  --series-1: #257de0; --series-1-soft: rgba(37,125,224,.18);
+  --ph-1: #257de0; --ph-2: #f47230; --ph-3: #00b894; --ph-4: #f2a600; --ph-5: #ee7fac;
+  --live: #008a17; --select: rgba(37,125,224,.12);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --bg: #111111; --surface-1: #191919; --border: #2c2c2c; --grid: #262626;
+    --text-primary: #efefef; --text-secondary: #9c9c9c;
+    --series-1: #338ced; --series-1-soft: rgba(51,140,237,.22);
+    --ph-1: #338ced; --ph-2: #e76624; --ph-3: #00a888; --ph-4: #d28e05; --ph-5: #e24d8b;
+    --live: #0aac23; --select: rgba(51,140,237,.16);
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
+       background: var(--bg); color: var(--text-primary); }
+header { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; padding: 12px 16px;
+         background: var(--surface-1); border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 5; }
+header h1 { font-size: 16px; margin: 0 8px 0 0; font-weight: 600; }
+select, button { font: inherit; color: inherit; background: var(--surface-1); border: 1px solid var(--border);
+                 border-radius: 6px; padding: 4px 8px; }
+button { cursor: pointer; }
+button:hover { border-color: var(--text-secondary); }
+label.chk { display: inline-flex; gap: 4px; align-items: center; color: var(--text-secondary); }
+a { color: var(--series-1); }
+.badge { font-size: 12px; padding: 1px 7px; border-radius: 10px; border: 1px solid var(--live); color: var(--live); }
+.muted { color: var(--text-secondary); }
+main { padding: 14px 16px 40px; max-width: 1400px; margin: 0 auto; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; margin-bottom: 12px; }
+.tile { background: var(--surface-1); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
+.tile .k { font-size: 12px; color: var(--text-secondary); }
+.tile .v { font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.tile .v small { font-size: 13px; font-weight: 400; color: var(--text-secondary); }
+.card { background: var(--surface-1); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; margin-bottom: 12px; }
+.card h2 { font-size: 13px; font-weight: 600; margin: 0 0 4px; display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; }
+.card h2 .muted { font-weight: 400; }
+.chart { position: relative; }
+canvas { display: block; width: 100%; touch-action: none; }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; color: var(--text-secondary); margin-top: 4px; }
+.legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
+#tip { position: fixed; pointer-events: none; background: var(--surface-1); border: 1px solid var(--border);
+       border-radius: 6px; padding: 6px 9px; font-size: 12px; box-shadow: 0 2px 10px rgba(0,0,0,.15);
+       display: none; z-index: 10; white-space: nowrap; font-variant-numeric: tabular-nums; }
+#tip b { font-weight: 600; }
+.tabs { display: flex; gap: 4px; margin-bottom: 8px; flex-wrap: wrap; }
+.tabs button.on { background: var(--text-primary); color: var(--surface-1); border-color: var(--text-primary); }
+.tablewrap { max-height: 520px; overflow: auto; }
+table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; font-size: 13px; }
+th, td { padding: 4px 8px; border-bottom: 1px solid var(--grid); text-align: right; white-space: nowrap; }
+th { position: sticky; top: 0; background: var(--surface-1); color: var(--text-secondary); font-weight: 500; }
+th:first-child, td:first-child, td.l, th.l { text-align: left; }
+tbody tr:hover { background: var(--select); }
+tr.cur td { font-weight: 600; }
+tr.click { cursor: pointer; }
+.err { color: #c62828; }
+</style>
+</head>
+<body>
+<header>
+  <h1>PPK2 power log</h1>
+  <select id="run" aria-label="Run"></select>
+  <span id="liveBadge" class="badge" hidden>live</span>
+  <label class="chk"><input type="checkbox" id="follow" checked> follow live</label>
+  <label class="chk"><input type="checkbox" id="logy"> log scale</label>
+  <button id="reset" title="Show the whole run (or double-click a chart)">Whole run</button>
+  <span class="muted" id="status"></span>
+</header>
+<main>
+  <div class="tiles" id="tiles"></div>
+
+  <div class="card">
+    <h2>Current <span class="muted" id="curNote"></span></h2>
+    <div class="chart"><canvas id="cCur" height="300"></canvas></div>
+    <div class="chart"><canvas id="cPhase" height="22"></canvas></div>
+    <div class="legend" id="legend"></div>
+  </div>
+  <div class="card">
+    <h2>Charge used <span class="muted">mAh, from the start of the view</span></h2>
+    <div class="chart"><canvas id="cMah" height="150"></canvas></div>
+  </div>
+
+  <div class="card">
+    <div class="tabs" id="tabs">
+      <button data-tab="runs" class="on">Runs</button>
+      <button data-tab="data">Data</button>
+      <button data-tab="wakes">Wakes</button>
+      <button data-tab="phases">Phases</button>
+      <span style="flex:1"></span>
+      <span class="muted" id="dl"></span>
+    </div>
+    <div class="tablewrap" id="table"></div>
+  </div>
+</main>
+<div id="tip"></div>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const css = (n) => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const fmt = (v, d = 2) => (v == null || !isFinite(v)) ? "–" : Number(v).toFixed(d);
+
+// Phase codes from the logic port, grouped so five colours cover them; Off (sleep) is left blank.
+const PHASE_GROUPS = [
+  { name: "Boot", codes: [1], c: "--ph-1" },
+  { name: "Wi-Fi / LTE connect", codes: [2, 3], c: "--ph-2" },
+  { name: "GNSS", codes: [4], c: "--ph-3" },
+  { name: "Send / OTA / Live", codes: [5, 6, 7], c: "--ph-4" },
+  { name: "Result (Ok, Queued, Fail, LowBatt)", codes: [8, 9, 10, 11, 12], c: "--ph-5" },
+];
+const phaseGroup = (code) => PHASE_GROUPS.find((g) => g.codes.includes(code));
+
+const S = { runs: [], name: null, data: null, view: null, details: null, tab: "runs",
+            hoverI: -1, drag: null, timer: null, busy: false };
+
+// ---------- data ----------
+async function api(path) {
+  const r = await fetch(path, { cache: "no-store" });
+  if (!r.ok) throw new Error(`${path}: ${r.status}`);
+  return r.json();
+}
+
+async function loadRuns() {
+  const j = await api("/api/runs");
+  S.runs = j.runs;
+  const sel = $("run");
+  const keep = S.name;
+  sel.innerHTML = "";
+  for (const r of S.runs) {
+    const o = document.createElement("option");
+    o.value = r.name;
+    o.textContent = `${r.name.replace(/\.csv$/, "")}${r.live ? "  ● live" : ""}`;
+    sel.appendChild(o);
+  }
+  if (!S.name) {
+    const live = S.runs.find((r) => r.live);
+    S.name = (live || S.runs[0] || {}).name || null;
+  }
+  if (S.name) sel.value = S.name;
+  if (S.tab === "runs") renderTable();
+  return keep !== S.name;
+}
+
+function points() { return Math.min(4000, Math.max(300, Math.round($("cCur").clientWidth * 1.5))); }
+
+async function loadSeries() {
+  if (!S.name || S.busy) return;
+  S.busy = true;
+  $("status").textContent = "loading…";
+  try {
+    const q = new URLSearchParams({ name: S.name, points: points() });
+    if (S.view) { q.set("t0", S.view[0]); q.set("t1", S.view[1]); }
+    S.data = await api("/api/series?" + q);
+    S.details = null;
+    $("status").textContent = "";
+    render();
+    if (S.tab === "wakes" || S.tab === "phases") loadDetails();
+  } catch (e) {
+    $("status").innerHTML = `<span class="err">${e.message}</span>`;
+  } finally { S.busy = false; }
+}
+
+async function loadDetails() {
+  if (!S.name) return;
+  const q = new URLSearchParams({ name: S.name });
+  if (S.view) { q.set("t0", S.view[0]); q.set("t1", S.view[1]); }
+  $("table").innerHTML = `<p class="muted">working…</p>`;
+  S.details = await api("/api/details?" + q);
+  renderTable();
+}
+
+const curRun = () => S.runs.find((r) => r.name === S.name) || {};
+
+// ---------- time labels ----------
+function wallText(ws, withDate) {
+  const d = S.data && S.data.date ? new Date(S.data.date + "T00:00:00") : null;
+  if (d) {
+    const t = new Date(d.getTime() + ws * 1000);
+    const hm = t.toTimeString().slice(0, 8);
+    return withDate ? `${t.getMonth() + 1}-${String(t.getDate()).padStart(2, "0")} ${hm}` : hm;
+  }
+  const s = ((ws % 86400) + 86400) % 86400;
+  return new Date(s * 1000).toISOString().slice(11, 19);
+}
+function durText(s) {
+  if (s == null) return "–";
+  if (s < 120) return `${s.toFixed(1)} s`;
+  if (s < 7200) return `${(s / 60).toFixed(1)} min`;
+  return `${Math.floor(s / 3600)} h ${String(Math.round((s % 3600) / 60)).padStart(2, "0")} m`;
+}
+
+// ---------- tiles ----------
+function renderTiles() {
+  const s = S.data.summary;
+  const tiles = [
+    ["Duration", durText(s.duration_s)],
+    ["Charge used", `${fmt(s.mah, 2)} <small>mAh</small>`],
+    ["Average", `${fmt(s.avg_ma, 2)} <small>mA</small>`],
+    ["Quiet (below wake)", `${fmt(s.quiet_ma, 2)} <small>mA</small>`],
+    ["Sleep floor (p10)", `${fmt(s.floor_ma, 2)} <small>mA</small>`],
+    ["Peak", `${fmt(s.peak_ma, 0)} <small>mA</small>`],
+    ["On 3000 mAh", `${fmt(s.days_3000, 1)} <small>days</small>`],
+  ];
+  $("tiles").innerHTML = tiles.map(([k, v]) => `<div class="tile"><div class="k">${k}</div><div class="v">${v}</div></div>`).join("");
+  const zoomed = !!S.view;
+  $("curNote").textContent = `${s.start ? s.start.replace("T", " ") : ""} → ${s.end ? s.end.slice(11) : ""}` +
+    ` · one point per ${durText(S.data.step * S.data.bin_s)}` + (zoomed ? " · zoomed (double-click to reset)" : " · drag to zoom");
+  $("liveBadge").hidden = !curRun().live;
+  const n = encodeURIComponent(S.name);
+  const win = S.view ? `&t0=${S.view[0]}&t1=${S.view[1]}` : "";
+  $("dl").innerHTML = `download: <a href="/api/csv?name=${n}${win}&points=${points()}">this view (CSV)</a> · <a href="/api/raw?name=${n}">raw file</a>`;
+}
+
+// ---------- charts ----------
+const PAD = { l: 56, r: 12, t: 8, b: 22 };
+
+function setupCanvas(cv) {
+  const dpr = window.devicePixelRatio || 1;
+  const w = cv.clientWidth, h = cv.getAttribute("height") | 0;
+  cv.style.height = h + "px";
+  if (cv.width !== w * dpr || cv.height !== h * dpr) { cv.width = w * dpr; cv.height = h * dpr; }
+  const g = cv.getContext("2d");
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, w, h);
+  return { g, w, h };
+}
+
+function xScale(w) {
+  const rows = S.data.rows;
+  const t0 = S.view ? S.view[0] : rows[0][0];
+  const t1 = S.view ? S.view[1] : rows[rows.length - 1][0] + rows[rows.length - 1][5] * S.data.bin_s;
+  const span = Math.max(t1 - t0, 0.1);
+  const pw = w - PAD.l - PAD.r;
+  return { t0, t1, x: (t) => PAD.l + (t - t0) / span * pw, t: (x) => t0 + (x - PAD.l) / pw * span };
+}
+
+function niceStep(raw) {
+  const p = Math.pow(10, Math.floor(Math.log10(raw)));
+  for (const m of [1, 2, 2.5, 5, 10]) if (m * p >= raw) return m * p;
+  return 10 * p;
+}
+const TIME_STEPS = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400];
+
+function drawXAxis(g, w, h, xs, labels) {
+  const rows = S.data.rows;
+  const w0 = rows[0][1], w1 = rows[rows.length - 1][1];
+  const span = (xs.t1 - xs.t0);
+  const want = Math.max(2, Math.floor((w - PAD.l - PAD.r) / 90));
+  const step = TIME_STEPS.find((s) => span / s <= want) || 86400;
+  g.strokeStyle = css("--grid"); g.fillStyle = css("--text-secondary");
+  g.font = "11px system-ui, sans-serif"; g.textAlign = "center"; g.textBaseline = "top";
+  // Ticks at round wall-clock times, placed at the elapsed time where the log reached them.
+  let j = 0;
+  const multiDay = (w1 - w0) > 86400 || Math.floor(w0 / 86400) !== Math.floor(w1 / 86400);
+  for (let W = Math.ceil(w0 / step) * step; W <= w1; W += step) {
+    while (j < rows.length - 1 && rows[j + 1][1] <= W) j++;
+    const a = rows[j], b = rows[Math.min(j + 1, rows.length - 1)];
+    if (b[1] < W || a[1] > W) continue;
+    const f = b[1] > a[1] ? (W - a[1]) / (b[1] - a[1]) : 0;
+    const t = a[0] + f * (b[0] - a[0]);
+    const x = xs.x(t);
+    if (x < PAD.l || x > w - PAD.r) continue;
+    g.beginPath(); g.moveTo(x + .5, PAD.t); g.lineTo(x + .5, h - PAD.b); g.stroke();
+    if (labels) {
+      let txt = wallText(W, multiDay && W % 86400 === 0).slice(0, step < 60 ? 8 : multiDay && W % 86400 === 0 ? 11 : 5);
+      g.fillText(txt, x, h - PAD.b + 5);
+    }
+  }
+}
+
+function drawCurrent() {
+  const cv = $("cCur");
+  const { g, w, h } = setupCanvas(cv);
+  const rows = S.data.rows;
+  if (!rows.length) { g.fillStyle = css("--text-secondary"); g.fillText("no data", 20, 20); return; }
+  const xs = xScale(w);
+  const logy = $("logy").checked;
+  let ymax = 0, ymin = Infinity;
+  for (const r of rows) { ymax = Math.max(ymax, r[4]); if (r[3] > 0) ymin = Math.min(ymin, r[3]); }
+  ymax = Math.max(ymax, 1);
+  let yv;
+  const ph = h - PAD.t - PAD.b;
+  const ticks = [];
+  if (logy) {
+    const lo = Math.pow(10, Math.floor(Math.log10(Math.max(ymin, 0.01))));
+    const hi = Math.pow(10, Math.ceil(Math.log10(ymax)));
+    const L0 = Math.log10(lo), L1 = Math.log10(hi);
+    yv = (v) => PAD.t + ph - (Math.log10(Math.max(v, lo)) - L0) / (L1 - L0) * ph;
+    for (let v = lo; v <= hi * 1.001; v *= 10) ticks.push(v);
+  } else {
+    const step = niceStep(ymax / 5);
+    const top = Math.ceil(ymax / step) * step;
+    yv = (v) => PAD.t + ph - v / top * ph;
+    for (let v = 0; v <= top + 1e-9; v += step) ticks.push(v);
+  }
+  // grid + y labels
+  g.strokeStyle = css("--grid"); g.fillStyle = css("--text-secondary"); g.lineWidth = 1;
+  g.font = "11px system-ui, sans-serif"; g.textAlign = "right"; g.textBaseline = "middle";
+  for (const v of ticks) {
+    const y = Math.round(yv(v)) + .5;
+    g.beginPath(); g.moveTo(PAD.l, y); g.lineTo(w - PAD.r, y); g.stroke();
+    g.fillText(v >= 1 ? String(+v.toFixed(0)) : String(+v.toPrecision(1)), PAD.l - 6, y);
+  }
+  g.save(); g.translate(12, PAD.t + ph / 2); g.rotate(-Math.PI / 2); g.textAlign = "center"; g.fillText("mA", 0, 0); g.restore();
+  drawXAxis(g, w, h, xs, true);
+
+  g.save();
+  g.beginPath(); g.rect(PAD.l, PAD.t, w - PAD.l - PAD.r, ph); g.clip();
+  // min..max band (peak of each point), then the mean line
+  if (S.data.step > 1) {
+    g.fillStyle = css("--series-1-soft");
+    g.beginPath();
+    rows.forEach((r, i) => { const x = xs.x(r[0]); i ? g.lineTo(x, yv(r[4])) : g.moveTo(x, yv(r[4])); });
+    for (let i = rows.length - 1; i >= 0; i--) g.lineTo(xs.x(rows[i][0]), yv(rows[i][3]));
+    g.closePath(); g.fill();
+  }
+  g.strokeStyle = css("--series-1"); g.lineWidth = 1.5; g.lineJoin = "round";
+  g.beginPath();
+  rows.forEach((r, i) => { const x = xs.x(r[0]), y = yv(r[2]); i ? g.lineTo(x, y) : g.moveTo(x, y); });
+  g.stroke();
+  // average reference line
+  const avg = S.data.summary.avg_ma;
+  if (avg) {
+    g.setLineDash([4, 4]); g.strokeStyle = css("--text-secondary"); g.lineWidth = 1;
+    const y = Math.round(yv(avg)) + .5;
+    g.beginPath(); g.moveTo(PAD.l, y); g.lineTo(w - PAD.r, y); g.stroke(); g.setLineDash([]);
+    const label = `avg ${fmt(avg, 2)} mA`, lw = g.measureText(label).width + 8;
+    g.fillStyle = css("--surface-1"); g.fillRect(w - PAD.r - lw, y - 15, lw, 14);
+    g.fillStyle = css("--text-secondary"); g.textAlign = "right"; g.textBaseline = "bottom";
+    g.fillText(label, w - PAD.r - 4, y - 2);
+  }
+  g.restore();
+  drawOverlay(g, w, h, xs);
+  S._yv = yv;
+}
+
+function drawPhase() {
+  const cv = $("cPhase");
+  const { g, w, h } = setupCanvas(cv);
+  if (!S.data.has_logic) {
+    g.fillStyle = css("--text-secondary"); g.font = "11px system-ui, sans-serif"; g.textBaseline = "middle";
+    g.fillText("no phase codes in this file (logged before fw 0.19)", PAD.l, h / 2);
+    return;
+  }
+  const rows = S.data.rows, xs = xScale(w);
+  g.fillStyle = css("--grid"); g.fillRect(PAD.l, 4, w - PAD.l - PAD.r, h - 8);
+  for (let i = 0; i < rows.length; i++) {
+    const grp = phaseGroup(rows[i][6]);
+    if (!grp) continue;
+    const x0 = xs.x(rows[i][0]);
+    const x1 = i + 1 < rows.length ? xs.x(rows[i + 1][0]) : xs.x(rows[i][0] + rows[i][5] * S.data.bin_s);
+    g.fillStyle = css(grp.c);
+    g.fillRect(x0, 4, Math.max(1, x1 - x0), h - 8);
+  }
+  g.fillStyle = css("--text-secondary"); g.font = "11px system-ui, sans-serif";
+  g.textAlign = "right"; g.textBaseline = "middle"; g.fillText("phase", PAD.l - 6, h / 2);
+  drawOverlay(g, w, h, xs);
+}
+
+function drawMah() {
+  const cv = $("cMah");
+  const { g, w, h } = setupCanvas(cv);
+  const rows = S.data.rows, xs = xScale(w), bin = S.data.bin_s;
+  let acc = 0; const cum = rows.map((r) => (acc += r[2] * r[5] * bin / 3600));
+  S._cum = cum;
+  const top0 = Math.max(acc, 0.001), step = niceStep(top0 / 4), top = Math.ceil(top0 / step) * step;
+  const ph = h - PAD.t - PAD.b;
+  const yv = (v) => PAD.t + ph - v / top * ph;
+  g.strokeStyle = css("--grid"); g.fillStyle = css("--text-secondary");
+  g.font = "11px system-ui, sans-serif"; g.textAlign = "right"; g.textBaseline = "middle";
+  for (let v = 0; v <= top + 1e-9; v += step) {
+    const y = Math.round(yv(v)) + .5;
+    g.beginPath(); g.moveTo(PAD.l, y); g.lineTo(w - PAD.r, y); g.stroke();
+    g.fillText(String(+v.toPrecision(3)), PAD.l - 6, y);
+  }
+  drawXAxis(g, w, h, xs, true);
+  g.strokeStyle = css("--series-1"); g.lineWidth = 2; g.lineJoin = "round";
+  g.beginPath();
+  rows.forEach((r, i) => { const x = xs.x(r[0] + r[5] * bin), y = yv(cum[i]); i ? g.lineTo(x, y) : g.moveTo(xs.x(r[0]), yv(0)), g.lineTo(x, y); });
+  g.stroke();
+  drawOverlay(g, w, h, xs, (i) => yv(cum[i]));
+}
+
+function drawOverlay(g, w, h, xs, yOf) {
+  if (S.drag && Math.abs(S.drag.x1 - S.drag.x0) > 2) {
+    g.fillStyle = css("--select");
+    g.fillRect(Math.min(S.drag.x0, S.drag.x1), PAD.t, Math.abs(S.drag.x1 - S.drag.x0), h - PAD.t - PAD.b);
+  }
+  const i = S.hoverI;
+  if (i < 0 || !S.data.rows[i]) return;
+  const x = Math.round(xs.x(S.data.rows[i][0])) + .5;
+  g.strokeStyle = css("--text-secondary"); g.lineWidth = 1;
+  g.beginPath(); g.moveTo(x, 2); g.lineTo(x, h - (h > 40 ? PAD.b : 2)); g.stroke();
+  const y = yOf ? yOf(i) : (S._yv && h > 40 ? S._yv(S.data.rows[i][2]) : null);
+  if (y != null) {
+    g.fillStyle = css("--series-1"); g.strokeStyle = css("--surface-1"); g.lineWidth = 2;
+    g.beginPath(); g.arc(x, y, 4, 0, Math.PI * 2); g.fill(); g.stroke();
+  }
+}
+
+function renderCharts() { if (S.data) { drawCurrent(); drawPhase(); drawMah(); } }
+
+function renderLegend() {
+  const items = [`<span><i style="background:${css("--series-1")}"></i>mean</span>`];
+  if (S.data && S.data.step > 1) items.push(`<span><i style="background:${css("--series-1-soft")}"></i>min–peak in each point</span>`);
+  if (S.data && S.data.has_logic) {
+    for (const g of PHASE_GROUPS) items.push(`<span><i style="background:${css(g.c)}"></i>${g.name}</span>`);
+    items.push(`<span><i style="background:${css("--grid")}"></i>Off / sleep</span>`);
+  }
+  $("legend").innerHTML = items.join("");
+}
+
+function render() {
+  if (!S.data) return;
+  renderTiles(); renderLegend(); renderCharts();
+  if (S.tab === "data") renderTable();
+}
+
+// ---------- hover / zoom ----------
+function rowAt(t) {
+  const rows = S.data.rows;
+  let lo = 0, hi = rows.length - 1;
+  while (lo < hi) { const m = (lo + hi + 1) >> 1; if (rows[m][0] <= t) lo = m; else hi = m - 1; }
+  return lo;
+}
+
+function onMove(ev) {
+  if (!S.data || !S.data.rows.length) return;
+  const cv = ev.currentTarget, rect = cv.getBoundingClientRect();
+  const x = ev.clientX - rect.left;
+  const xs = xScale(cv.clientWidth);
+  if (S.drag) S.drag.x1 = Math.max(PAD.l, Math.min(cv.clientWidth - PAD.r, x));
+  if (x < PAD.l || x > cv.clientWidth - PAD.r) { hideTip(); if (S.drag) renderCharts(); return; }
+  S.hoverI = rowAt(xs.t(x));
+  renderCharts();
+  const r = S.data.rows[S.hoverI];
+  const lines = [`<b>${wallText(r[1], true)}</b> <span class="muted">t = ${durText(r[0])}</span>`,
+    `mean <b>${fmt(r[2], 2)} mA</b>`];
+  if (r[5] > 1) lines.push(`min ${fmt(r[3], 2)} · peak ${fmt(r[4], 0)} mA <span class="muted">(${durText(r[5] * S.data.bin_s)})</span>`);
+  else lines.push(`peak ${fmt(r[4], 0)} mA`);
+  if (S._cum) lines.push(`used ${fmt(S._cum[S.hoverI], 3)} mAh since view start`);
+  if (S.data.has_logic) {
+    let p = S.data.phases[r[6]] || `code${r[6]}`;
+    const flags = [r[7] ? "motion INT" : "", r[8] ? "modem RI" : ""].filter(Boolean).join(", ");
+    lines.push(`phase ${p}${flags ? " · " + flags : ""}`);
+  }
+  const tip = $("tip");
+  tip.innerHTML = lines.join("<br>");
+  tip.style.display = "block";
+  const tw = tip.offsetWidth;
+  tip.style.left = (ev.clientX + 14 + tw > innerWidth ? ev.clientX - tw - 14 : ev.clientX + 14) + "px";
+  tip.style.top = (ev.clientY + 14) + "px";
+}
+function hideTip() { $("tip").style.display = "none"; S.hoverI = -1; }
+
+for (const id of ["cCur", "cPhase", "cMah"]) {
+  const cv = $(id);
+  cv.addEventListener("pointermove", onMove);
+  cv.addEventListener("pointerleave", () => { hideTip(); if (!S.drag) renderCharts(); });
+  cv.addEventListener("pointerdown", (ev) => {
+    const x = ev.clientX - cv.getBoundingClientRect().left;
+    if (x < PAD.l) return;
+    S.drag = { x0: x, x1: x, w: cv.clientWidth };
+    cv.setPointerCapture(ev.pointerId);
+  });
+  cv.addEventListener("pointerup", () => {
+    const d = S.drag; S.drag = null;
+    if (!d || Math.abs(d.x1 - d.x0) < 6) { renderCharts(); return; }
+    const xs = xScale(d.w);
+    const a = xs.t(Math.min(d.x0, d.x1)), b = xs.t(Math.max(d.x0, d.x1));
+    if (b - a < 1) { renderCharts(); return; }
+    S.view = [+a.toFixed(1), +b.toFixed(1)];
+    loadSeries();
+  });
+  cv.addEventListener("dblclick", () => { S.view = null; loadSeries(); });
+}
+
+// ---------- tables ----------
+function table(head, rows, opts = {}) {
+  const th = head.map((h, i) => `<th class="${opts.left && opts.left.includes(i) ? "l" : ""}">${h}</th>`).join("");
+  const tb = rows.map((r) => `<tr${r.attrs || ""}>${r.cells.map((c, i) => `<td class="${opts.left && opts.left.includes(i) ? "l" : ""}">${c}</td>`).join("")}</tr>`).join("");
+  return `<table><thead><tr>${th}</tr></thead><tbody>${tb || `<tr><td colspan="${head.length}" class="muted l">nothing here</td></tr>`}</tbody></table>`;
+}
+
+function renderTable() {
+  const el = $("table");
+  if (S.tab === "runs") {
+    el.innerHTML = table(
+      ["Run", "Start", "Duration", "mAh", "Avg mA", "Quiet mA", "Floor mA", "Peak mA", "Days on 3000 mAh", "Size"],
+      S.runs.map((r) => ({
+        attrs: ` class="click${r.name === S.name ? " cur" : ""}" data-run="${r.name}"`,
+        cells: [r.name.replace(/\.csv$/, "") + (r.live ? ` <span class="badge">live</span>` : "") + (r.pending ? ` <span class="muted">(summing…)</span>` : ""),
+          r.start ? r.start.replace("T", " ") : "–", durText(r.duration_s), fmt(r.mah, 2), fmt(r.avg_ma, 2),
+          fmt(r.quiet_ma, 2), fmt(r.floor_ma, 2), fmt(r.peak_ma, 0), fmt(r.days_3000, 1),
+          `${(r.size / 1048576).toFixed(1)} MB`],
+      })), { left: [0, 1] });
+    el.querySelectorAll("tr[data-run]").forEach((tr) => tr.addEventListener("click", () => selectRun(tr.dataset.run)));
+    return;
+  }
+  if (S.tab === "data") {
+    if (!S.data) return;
+    const logic = S.data.has_logic;
+    const step = durText(S.data.step * S.data.bin_s);
+    el.innerHTML = `<p class="muted" style="margin:0 0 6px">One row per point on the chart (${step} each). Zoom in for finer rows; 100 ms is the finest.</p>` + table(
+      ["Time", "t", "Mean mA", "Min mA", "Peak mA", "mAh"].concat(logic ? ["Phase", "Motion", "RI"] : []),
+      S.data.rows.map((r) => ({ cells: [wallText(r[1], true), durText(r[0]), fmt(r[2], 3), fmt(r[3], 3), fmt(r[4], 1),
+        fmt(r[2] * r[5] * S.data.bin_s / 3600, 4)].concat(logic ? [S.data.phases[r[6]] || r[6], r[7] ? "●" : "", r[8] ? "●" : ""] : []) })),
+      { left: [0] });
+    return;
+  }
+  if (!S.details) { loadDetails().catch((e) => (el.innerHTML = `<p class="err">${e.message}</p>`)); return; }
+  const d = S.details;
+  if (S.tab === "wakes") {
+    const w = d.wakes;
+    const tot = w.reduce((a, x) => a + x.mah, 0);
+    el.innerHTML = `<p class="muted" style="margin:0 0 6px">${w.length} wakes above ${fmt(d.wake_thresh_ma, 1)} mA (1.5 × floor + 10) in this view, ` +
+      `${fmt(tot, 3)} mAh (${fmt(d.summary.mah ? tot / d.summary.mah * 100 : 0, 0)} % of the charge), mean ${fmt(w.length ? tot / w.length : null, 3)} mAh each. Click a row to zoom to it.</p>` +
+      table(["Start", "t", "Length", "mAh", "Peak mA", "Phases"],
+        w.map((x) => ({ attrs: ` class="click" data-t="${x.t}" data-len="${x.length_s}"`,
+          cells: [x.start ? x.start.replace("T", " ") : "–", durText(x.t), durText(x.length_s), fmt(x.mah, 3), fmt(x.peak_ma, 0), x.phases || ""] })),
+        { left: [0, 5] });
+    el.querySelectorAll("tr[data-t]").forEach((tr) => tr.addEventListener("click", () => {
+      const t = +tr.dataset.t, len = +tr.dataset.len, pad = Math.max(5, len * 0.5);
+      S.view = [+(t - pad).toFixed(1), +(t + len + pad).toFixed(1)];
+      loadSeries();
+    }));
+    return;
+  }
+  if (S.tab === "phases") {
+    const p = d.phases;
+    if (!p) { el.innerHTML = `<p class="muted">No phase codes in this file (logged before fw 0.19).</p>`; return; }
+    const pulse = (v) => v == null ? "low the whole time (not wired?)" : `${v} low pulses`;
+    el.innerHTML = table(["Phase", "Time", "mAh", "Share", "Peak mA", "Times entered"],
+      p.rows.map((r) => ({ cells: [r.phase, durText(r.time_s), fmt(r.mah, 3), `${fmt(r.share, 1)} %`, fmt(r.peak_ma, 0), r.times] })),
+      { left: [0] }) + `<p class="muted">Motion INT (D4): ${pulse(p.int_pulses)} · Modem RI (D5): ${pulse(p.ri_pulses)}</p>`;
+  }
+}
+
+$("tabs").addEventListener("click", (ev) => {
+  const b = ev.target.closest("button[data-tab]");
+  if (!b) return;
+  S.tab = b.dataset.tab;
+  document.querySelectorAll("#tabs button").forEach((x) => x.classList.toggle("on", x === b));
+  renderTable();
+});
+
+// ---------- controls ----------
+function selectRun(name) {
+  S.name = name; S.view = null; S.data = null; S.details = null;
+  $("run").value = name;
+  if (S.tab === "runs") renderTable();
+  loadSeries();
+}
+$("run").addEventListener("change", (e) => selectRun(e.target.value));
+$("reset").addEventListener("click", () => { S.view = null; loadSeries(); });
+$("logy").addEventListener("change", renderCharts);
+let rz; addEventListener("resize", () => { clearTimeout(rz); rz = setTimeout(renderCharts, 100); });
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", render);
+
+// Follow a growing file: refresh the whole-run view every 10 s, the runs table every 30 s.
+let tick = 0;
+setInterval(async () => {
+  tick++;
+  try {
+    if (tick % 3 === 0) await loadRuns();
+    if ($("follow").checked && curRun().live && !S.view && !S.drag) await loadSeries();
+  } catch (e) { $("status").innerHTML = `<span class="err">${e.message}</span>`; }
+}, 10000);
+
+loadRuns().then(loadSeries).catch((e) => ($("status").innerHTML = `<span class="err">${e.message}</span>`));
+</script>
+</body>
+</html>

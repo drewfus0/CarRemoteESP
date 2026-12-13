@@ -80,6 +80,8 @@ tools/.venv/Scripts/python tools/ppk_log.py --ampere --label overnight
 
 **On the road (Raspberry Pi `rpi-PPK2`, user `tester`):** the same script in `~/ppk` runs as a systemd user service, `ppk-trip`, started at boot (`--ampere --label trip`, new CSV in `~/ppk/ppk_runs/` per start, restarts within 10 s if the PPK2 drops out). The CSV is fsynced every 10 s, so a power cut loses at most ~10 s. Power the Pi from a power bank (not the car's socket, which goes off with the ignition and would take the board with it) and use the phone hotspot so the Pi's clock is set. The Pi 3B+ keeps up at ~55 kS/s with logic decoding. Copy logs back with `scp "tester@rpi-PPK2.local:ppk/ppk_runs/*trip*.csv" tools\ppk_runs\`. Peaks above 1 A (LTE transmit) exceed the PPK2's range, so peaks are clipped on cellular; the averages still hold.
 
+**Watching the Pi logs from the web:** `tools/ppk_web.py` (+ `ppk_web.html`) is a read-only viewer for the run CSVs: a table of all runs (duration, mAh, average, quiet and floor current, peak, days on 3000 mAh), a current graph with the phase strip, a charge-used graph, and Data / Wakes / Phases tables for the visible window, with CSV downloads. Drag on a graph to zoom, double-click for the whole run. The newest file follows live (refresh every 10 s). Standard library only; big runs are reduced on the server to about one point per pixel, so a 35 h run loads quickly over a slow link. Locally: `python tools/ppk_web.py` then http://localhost:8080. On the Pi it runs as the user service `ppk-web` on 127.0.0.1:8080 (install steps at the top of `tools/ppk-web.service`; set a password in `~/ppk/ppk_web.env`, any user name works). To reach it from anywhere, the playit.gg agent on the Pi tunnels that port: `sudo apt install --no-install-recommends playit` from playit's apt repo (steps in the playit-agent README), `playit setup` to link the agent to the account, `sudo systemctl enable --now playit`, then add a tunnel on playit.gg to local 127.0.0.1:8080 and open the address it gives. Tunnels are plain HTTP unless it is an HTTPS (Premium) tunnel, so the password is only light protection; nothing on the page can change the logger.
+
 (Fixed 2026-11-21: samples arrive in chunks spanning several 100 ms bins, and earlier versions put each chunk in one bin and skipped the rest, so the mAh totals and per-wake charge read ~40 % low; averages were right. Earlier PHASE2 wake charges, e.g. 0.053 mAh per Wi-Fi check-in, are low by about that much: it's ~0.08 mAh.)
 
 ## Sleep current hunt: 2026-11-16/17 (PPK2, 3.8 V, `phase2.5-0.14`, 2-min interval)
@@ -216,3 +218,56 @@ Logged by the Pi (`ppk-trip` service) 18:34-20:28, lined up with the history tra
 - **Brownouts: 26 on 2026-11-21, none before** (the only other `crashed` alerts, 2 on 11-11, were panics), all since the PPK2 has been in series. The cell was resting ~3.95 V. They hit at modem power-on, on Wi-Fi peaks, and at the start of a drive (4 in a row at 19:12-19:16; 4 more at 18:36 during the cellular OTA). So it's series resistance in the rig (PPK2 shunt and range switching, jumper leads, holder) on top of a weak cell. Each costs a restart plus a repeated Wi-Fi scan, ~0.5-1 mAh.
 
 **Next:** fix the D0 wire; add a 470-1000 µF low-ESR capacitor across the board's BAT input (board side of the PPK2, so it's still measured) and use shorter, thicker leads; another short drive to see whether the brownouts stop and to get Lte/Send/OkCell properly labelled. Firmware ideas from this: end moving mode sooner once GPS shows the car stationary; keep the "Wi-Fi failed recently" skip across a brownout restart.
+
+## Battery run on a tested 2000 mAh cell: 2026-12-09 to 11 (PPK2 ampere mode, `phase2.5-0.19`, Pi logger)
+Cell tested at 2000 mAh beforehand, charged overnight on the board. DIPs all off except USB, board on the bench at home, Wi-Fi check-ins, 10-min interval. Logged by the Pi (`ppk-trip`); still running. CSVs on the Pi: `20261128-030514-trip.csv`, `20261210-113924-trip.csv`, `20261211-042150-trip.csv`. The first and second file names carry the Pi's stale boot clock; the wall times inside are right once it syncs.
+
+**Why this run:** in the two discharges before it (2026-12-05 and 12-07, same cell, no PPK2) the cell went 4.26 V to the 3.30 V shutdown in 33.6 h. With 2000 mAh that means ~52 mA average, against ~8.5 mA measured on the bench. The voltage in this run falls about 7× slower at the same current, so the board was drawing ~50 mA then, most likely with DIPs left on.
+
+**Pi power cuts:** the Pi runs on power banks and went off twice (2026-12-10 11:39-17:46 and 12-11 04:24-06:28). The PPK2 is in series, so the board lost power too: device history has the same gaps and it cold-booted on return. No charge was drawn during the gaps, so the logged total is the whole discharge.
+
+| Segment | Logged | Charge | Average |
+|---|---|---|---|
+| 12-09 15:58 → 12-10 11:39 | 19.7 h | 207.6 mAh | 10.5 mA (4 motion wakes, 3 while connecting the rig) |
+| 12-10 17:46 → 12-11 04:24 | 10.6 h | 100.7 mAh | 9.5 mA (1 motion wake) |
+| 12-11 06:28 → 12:04 | 5.6 h | 47.3 mAh | **8.45 mA** (quiet) |
+| **Total** | **35.9 h** | **355.6 mAh** | **9.9 mA** |
+
+- **Sleep floor 7.6-7.7 mA** all run. Wi-Fi check-ins at −61 dBm. No `crashed`, brownout or low-battery alerts; nothing queued. Peaks 440-900 mA in normal running, 1686 mA only at the cold boots after the power cuts.
+- **Logic port D0 fixed:** Lte, Send, OkCell and Boot now all appear.
+- **Cell:** 4.25 V on the charger, 4.13 V resting after unplugging, **4.02 V resting** after 356 mAh. Gauge 94 → 79 % over ~350 mAh, which points to **~2000-2300 mAh**, in line with the test. The first reading after each cold boot reads ~60 mV low (4.00, 3.98 V); the next check-in is back to rest.
+- **False motion wakes on a still bench:** 2 more tracking wakes after setup (2026-12-10 02:42 and 19:30, each with a `moved` alert, ~10 min on cellular, **~9-10 mAh**), plus 4 unconfirmed ~70 s wakes. Tracking wakes were ~13 % of the charge used in this run.
+
+**Runtime (~87 % usable, from ~4.11 V rest to the 3.30 V shutdown):**
+
+| Cell | Quiet (8.45 mA) | As in this run (9.9 mA) |
+|---|---|---|
+| 2000 mAh, ~1750 mAh usable | ~8.6 days | ~7.4 days |
+| 3000 mAh, ~2600 mAh usable | ~12.8 days | ~10.9 days |
+
+**Next (as of 12-11):** let it run to shutdown (around 2026-12-17 to 18) and take the PPK2 total as the measured usable capacity. Look at the motion threshold / confirmation: false wakes on a still board are the biggest avoidable cost.
+
+### Update: 2026-12-11 to 13
+Three more Pi power cuts (12-11 17:03-22:00, 12-12 08:22-17:43, plus a ~2 min restart at 12-12 00:09); history has the same gaps, so the board was off too and the total still covers the whole discharge. Later CSVs: `20261211-170312-trip.csv`, `20261212-000846-trip.csv`, `20261212-081833-trip.csv`.
+
+| Segment (on battery) | Logged | Charge | Average | What happened |
+|---|---|---|---|---|
+| 12-09 15:58 → 12-11 12:04 | 35.9 h | 355.6 mAh | 9.9 mA | Above |
+| 12-11 12:04 → 17:03 | 5.0 h | 124.1 mAh | **~25 mA** | Wi-Fi and LTE both failing (below) |
+| 12-11 22:00 → 12-12 08:22 | 10.4 h | 104.5 mAh | ~10 mA | 1 false motion wake (00:20) |
+| 12-12 17:43 → 12-13 02:06 | 8.4 h | 143.2 mAh | 17 mA | Board handled 21:57-23:00 (844 motion interrupts, 2 `moved` alerts, ~1 h tracking); cabin sensor now SHT40 |
+| **Total** | **59.7 h** | **727 mAh** | **12.2 mA** | |
+
+- **Cell:** 3.875 V resting, gauge 60 %. Gauge 94 → 60 % over ~720 mAh → **~2100 mAh**, in line with the 2000 mAh test. ~1000 mAh of ~1750 usable left: ~5 days quiet (8.5 mA), ~3.5 days at this run's average.
+- **Sleep floor rises as the cell falls:** 7.6 mA at ~4.1 V, 8.0 mA at ~3.88 V, i.e. constant power (~31 mW), as from a switching regulator. Expect ~8.5 mA near 3.5 V.
+- No `crashed` or brownout alerts; nothing queued. Logic port now also shows `Queued`.
+
+**Wi-Fi and LTE failing together (12-11 ~12:40-16:45).** From the device log uploaded at 15:45 ("after failed check-ins"): every check-in skipped Wi-Fi (`failed recently`), powered the modem, got `[net] attach failed` after 61 s, and slept only **120 s** before trying again. Each try: 64 s awake, ~1 mAh, against ~0.08 mAh for a Wi-Fi check-in. When LTE finally attached (505-03, CSQ 17, RSRP −114), the device found no home Wi-Fi and no GPS fix, raised **`moved_wifi`** and tracked for 10 min on cellular (~12 mAh). This happened 3 times (13:55, 15:45, 16:26); history has 30-58 min gaps. LTE PPK2 phase: 39 min, 46 mAh in the segment. Cause of both networks failing at once not known (board moved or covered, router off?).
+
+**Firmware fixes from this:**
+- Back off after failed check-ins: double the retry interval up to the normal 10 min instead of a fixed 120 s.
+- Don't raise `moved_wifi` when the only evidence is "no network": require a GPS fix away from home, or Wi-Fi missing on a check-in where the scan itself worked (other networks seen).
+- False motion wake on a still board again (12-12 00:20): the motion threshold item stands.
+
+**Next:** unchanged. Run to shutdown (now ~12-16 to 18) for the measured usable capacity.
+
