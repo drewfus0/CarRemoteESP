@@ -9,7 +9,7 @@
 #define SECRETS_CONFIGURED 0
 #endif
 
-#define FW_VERSION "phase2.5-0.21"
+#define FW_VERSION "phase2.5-0.22"
 
 // States
 //   MOVING    ignition on (page "driving" counts as on), or moved without it (until 10 min after
@@ -61,6 +61,19 @@ constexpr uint32_t GNSS_RETRY_S = 30;            // awake modes: GPS off when it
 constexpr uint32_t BATT_SAG_CONFIRM_S = 180;
 constexpr uint32_t MODEM_BOOT_GRACE_MS = 30000;  // ignore the boot banner this long after our own power-on
 constexpr uint32_t GNSS_WATCHDOG_S = 180;        // awake modes: no fix this long -> restart GPS
+// ...but before the first fix of a run (a cold start: the modem is powered off between check-ins,
+// so it keeps no satellite data) a restart throws away the search. While the receiver still
+// reports itself on, wait this long before restarting it (0.22; 12-12 trip: no fix in 70 min
+// with a restart every 3 min).
+constexpr uint32_t GNSS_COLD_WATCHDOG_S = 900;
+// A-GPS (0.22): once per run in an awake mode, with no fix yet and the data link up, ask the
+// modem to download assistance data (AT+CAGPS). A few KB of mobile data per trip. Not yet seen
+// working on this board: the reply is logged, and an ERROR stops it until the next boot.
+constexpr bool GNSS_AGPS = true;
+constexpr uint32_t AGPS_TIMEOUT_S = 30;
+// A trip that had GPS on this long without one fix, or a modem restart we didn't ask for,
+// uploads the device log when it ends (0.22).
+constexpr uint32_t NOFIX_LOG_MIN_S = 300;
 constexpr uint32_t HIST_STALE_S = 180;           // history: a last fix older than this is "stale"
 constexpr uint32_t GNSS_FIX_TIMEOUT_S = 45;     // parked check-in: give up on a fix after this
 constexpr uint32_t PARKED_AWAKE_LIMIT_S = 150;  // parked check-in: never stay awake longer

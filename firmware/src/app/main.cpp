@@ -161,6 +161,10 @@ static uint32_t gnssOnMs = 0;     // millis() when GNSS was last switched on
 static uint32_t lastFixMs = 0;    // millis() of the latest fresh fix (this run)
 static uint16_t gnssRestarts = 0; // GPS watchdog restarts this run
 static uint16_t modemReboots = 0; // modem restarts we didn't ask for, this run
+static uint32_t gnssFirstOnMs = 0;  // millis() when GNSS was first switched on this run
+static uint16_t ttffS = 0;          // time to this run's first fix, from gnssFirstOnMs (0 = none yet)
+static uint8_t agpsState = 0;       // A-GPS this run: 0 not tried, 1 ok, 2 failed
+static bool agpsUnsupported = false;  // the modem answered ERROR: don't ask again this boot
 static uint32_t modemOnMs = 0;    // millis() when GPIO21 last powered the modem
 static int restMv = 0;            // battery mV for mode decisions (see decisionMv)
 static bool modemReady = false;  // UART open and modem answering
@@ -763,7 +767,36 @@ static void setGnss(bool on) {
     return;
   }
   gnssOn = modem.gnssPower(on) ? on : gnssOn;
-  if (on && gnssOn) gnssOnMs = millis();
+  if (on && gnssOn) {
+    gnssOnMs = millis();
+    if (!gnssFirstOnMs) gnssFirstOnMs = gnssOnMs ? gnssOnMs : 1;
+  }
+}
+
+// Seconds GPS has been searching this run without any fix (0 once there's been one).
+static uint32_t gpsWaitS() {
+  return (gnssFirstOnMs && !lastFixMs) ? (millis() - gnssFirstOnMs) / 1000 : 0;
+}
+
+// A-GPS (0.22): assistance data from the network makes a cold start take seconds, not minutes.
+// Once per run, only while there's no fix yet. The reply format isn't confirmed on this board,
+// so the whole answer goes to the log.
+static void tryAgps() {
+  if (!GNSS_AGPS || agpsState || agpsUnsupported || !gnssOn || !networkUp || lastFixMs) return;
+  String r;
+  bool ok = at.cmd("AT+CAGPS", &r, AGPS_TIMEOUT_S * 1000UL);
+  if (ok && r.indexOf("AGPS") < 0) {  // OK first, the result as a separate line later
+    String line;
+    if (at.waitFor("AGPS", &line, AGPS_TIMEOUT_S * 1000UL)) r += " " + line;
+  }
+  r.replace("\r", " ");
+  r.replace("\n", " ");
+  r.trim();
+  bool success = ok && r.indexOf("success") >= 0;
+  agpsState = success ? 1 : 2;
+  if (!ok && r.indexOf("ERROR") >= 0 && r.indexOf("CME") < 0) agpsUnsupported = true;
+  LOG("[gnss] A-GPS %s after %lus without a fix: %s\n", success ? "ok" : "failed", gpsWaitS(),
+      r.length() ? r.c_str() : "(no reply)");
 }
 
 // Awake modes: if fixes stop, restart the receiver. A modem reset (e.g. a voltage dip on
@@ -781,6 +814,13 @@ static void gnssWatchdog() {
   r.replace("\r", " ");
   r.replace("\n", " ");
   r.trim();
+  // Still searching for the first fix of a cold start, and the receiver says it's on: let it go
+  // on (a restart starts the search again). A modem reset shows here as power 0.
+  bool pwrOn = r.indexOf("+CGNSSPWR: 1") >= 0 || r.indexOf("+CGNSSPWR:1") >= 0;
+  if (!lastFixMs && pwrOn && millis() - since < GNSS_COLD_WATCHDOG_S * 1000UL) {
+    LOG("[gnss] no first fix after %lus, receiver on: still searching\n", gpsWaitS());
+    return;
+  }
   LOG("[gnss] no fix for %lus (%s): restarting GPS\n", (millis() - since) / 1000, r.c_str());
   modem.gnssPower(false);
   delay(500);
@@ -861,7 +901,12 @@ static void checkGpsMove(const GnssFix& f) {
 }
 
 static void storeFix(const GnssFix& f) {
-  lastFixMs = millis();
+  if (!lastFixMs && gnssFirstOnMs) {
+    ttffS = (uint16_t)min<uint32_t>((millis() - gnssFirstOnMs) / 1000, 65535);
+    LOG("[gnss] first fix %us after GPS on, %d sats (%u restarts, A-GPS %s)\n", ttffS, f.sats,
+        gnssRestarts, agpsState == 1 ? "ok" : agpsState == 2 ? "failed" : "not used");
+  }
+  lastFixMs = millis() ? millis() : 1;
   checkGpsMove(f);
   rtc.lat = f.lat;
   rtc.lon = f.lon;
@@ -1268,6 +1313,11 @@ struct HistExtras {
   float rh;      // NAN = none
   int wifiRssi;  // dBm, 0 = not on Wi-Fi
   int csq;       // 0-31, 99 = not on cellular / unknown
+  // GPS and modem this run (0.22), so a trip without fixes can be explained afterwards.
+  uint16_t ttffS;     // first fix came this long after GPS on (0 = none yet)
+  uint32_t gpsWaitS;  // GPS on this long without any fix (0 = had one, or GPS not used)
+  uint16_t gnssRestarts, modemReboots;
+  uint8_t agps;       // 0 not tried, 1 ok, 2 failed
 };
 
 static void addHistory(JsonDocument& doc, const HistPoint& p, const HistExtras* x = nullptr) {
@@ -1293,6 +1343,11 @@ static void addHistory(JsonDocument& doc, const HistPoint& p, const HistExtras* 
   if (!isnan(x->rh)) h["rh"] = serialized(String(x->rh, 0));
   if (x->wifiRssi) h["wifiRssi"] = x->wifiRssi;
   if (x->csq != 99) h["csq"] = x->csq;
+  if (x->ttffS) h["ttffS"] = x->ttffS;
+  if (x->gpsWaitS) h["gpsWaitS"] = x->gpsWaitS;
+  if (x->gnssRestarts) h["gnssR"] = x->gnssRestarts;
+  if (x->modemReboots) h["modemR"] = x->modemReboots;
+  if (x->agps) h["agps"] = x->agps == 1 ? "ok" : "failed";
 }
 
 // This run's history point: battery and temperature always; position only once we've had a fix
@@ -1450,7 +1505,8 @@ static bool report(bool pollCmd) {
   for (int i = 0; i < backlog; i++) addHistory(doc, rtc.hist[(rtc.histHead + i) % HIST_BUF]);
   if (now) {
     HistExtras x{dataBytesEstimate() / 1024, pw.hasCrate, pw.crate, boardC(isAwakeMode(mode)),
-                 hasCabin ? rh : NAN, onWifi ? wifilink::rssi() : 0, onWifi ? 99 : net.csq};
+                 hasCabin ? rh : NAN, onWifi ? wifilink::rssi() : 0, onWifi ? 99 : net.csq,
+                 ttffS, gpsWaitS(), gnssRestarts, modemReboots, agpsState};
     addHistory(doc, cur, &x);
   }
   s["histQueued"] = rtc.histCount - backlog;
@@ -2046,6 +2102,17 @@ void loop() {
     if (!isAwakeMode(mode)) {
       if (mode == Mode::Shutdown) addAlert("shutdown");
       if (rtc.battLow && mode != Mode::Shutdown && !rtc.lowBattAlerted) addAlert("lowbatt");
+      // 0.22: the log only holds the last ~3 KB, so sum up the trip's GPS and modem in one line,
+      // and upload the log when the trip had no fix or the modem restarted by itself.
+      uint32_t waitS = gpsWaitS();
+      String gps = ttffS ? "first fix after " + String(ttffS) + " s" : "no fix in " + String(waitS) + " s";
+      LOG("[trip] GPS %s, %u GPS restarts, %u modem restarts, A-GPS %s, battery %d mV\n", gps.c_str(),
+          gnssRestarts, modemReboots, agpsState == 1 ? "ok" : agpsState == 2 ? "failed" : "not used",
+          batteryMv());
+      if ((waitS >= NOFIX_LOG_MIN_S || modemReboots) && !logPending) {
+        logPending = true;  // sent after the report below (runDeferred)
+        logReason = waitS >= NOFIX_LOG_MIN_S ? "trip without GPS fix" : "modem restarted on trip";
+      }
       // let the page see the new mode before sleeping
       if (networkUp && report(true) && rtc.battLow && mode != Mode::Shutdown) rtc.lowBattAlerted = true;
       goToSleep(intervalFor(mode));  // full interval: we just reported
@@ -2067,6 +2134,7 @@ void loop() {
   if (isAwakeMode(mode)) {
     gnssKeepOn();
     gnssWatchdog();
+    tryAgps();
   }
 
   if (lastReportMs == 0 || millis() - lastReportMs >= intervalFor(mode) * 1000UL) {

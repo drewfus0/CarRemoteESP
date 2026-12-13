@@ -255,7 +255,7 @@ Three more Pi power cuts (12-11 17:03-22:00, 12-12 08:22-17:43, plus a ~2 min re
 | 12-09 15:58 → 12-11 12:04 | 35.9 h | 355.6 mAh | 9.9 mA | Above |
 | 12-11 12:04 → 17:03 | 5.0 h | 124.1 mAh | **~25 mA** | Wi-Fi and LTE both failing (below) |
 | 12-11 22:00 → 12-12 08:22 | 10.4 h | 104.5 mAh | ~10 mA | 1 false motion wake (00:20) |
-| 12-12 17:43 → 12-13 02:06 | 8.4 h | 143.2 mAh | 17 mA | Board handled 21:57-23:00 (844 motion interrupts, 2 `moved` alerts, ~1 h tracking); cabin sensor now SHT40 |
+| 12-12 17:43 → 12-13 02:06 | 8.4 h | 143.2 mAh | 17 mA | Short drive to the supermarket 21:57-23:07, board in a cardboard box on the passenger seat (844 motion interrupts, 2 `moved` alerts, ~1 h tracking; no GPS fix, see the 0.22 section); cabin sensor now SHT40 |
 | **Total** | **59.7 h** | **727 mAh** | **12.2 mA** | |
 
 - **Cell:** 3.875 V resting, gauge 60 %. Gauge 94 → 60 % over ~720 mAh → **~2100 mAh**, in line with the 2000 mAh test. ~1000 mAh of ~1750 usable left: ~5 days quiet (8.5 mA), ~3.5 days at this run's average.
@@ -281,3 +281,14 @@ Built (`pio run -e app`), not installed yet: the battery run on 0.19 is still go
 - **Motion at home checks Wi-Fi first:** confirmed motion with home Wi-Fi still connecting → no `moved` alert, a normal Wi-Fi check-in, and the next check-in in 2 min (`MOTION_HOME_RECHECK_S`). A car driving away is out of range by then, and driving retriggers the motion wake. Away from home, or with Wi-Fi skipped, it alerts as before.
 
 **To test (bench):** router off for 3 check-ins → no `moved_wifi`, sleeps back off, history rows with `net: failed` appear once it reconnects. Tap the desk → not confirmed (peak logged). Shake 15 s → confirmed, "home Wi-Fi is still here", no alert, check-in 2 min later. Then a short drive: `moved` within a minute or two of pulling away.
+
+## Firmware `phase2.5-0.22` (2026-12-14): GPS on the 12-12 trip
+**What happened:** on the 12-12 drive (21:57-23:07, board in a cardboard box on the passenger seat, Pi logger along) the board tracked the whole time, but the GPS never got a fix in ~70 min. Every report carried the saved home spot (`est`), so the page saw a 0 km trip and listed none ("Parked, no trips in 7 days"). Earlier 0.19 trips did get fixes (11-21, 11-23, 11-24, 12-04), but the first fix often came late (16 min on 11-23) and several short moves got none. The modem is powered off between check-ins, so every trip is a cold start with no assistance data. 0.19 restarted the receiver every 3 min without a fix, which may restart a slow cold-start search each time. The drive also had ~8 min of LTE re-attach and sag to ~3.5 V under transmit, so a modem reset is possible. The device log from that night was overwritten, and the status fields that count GPS and modem restarts are overwritten by the next report, so the cause isn't known.
+
+Built and published for OTA on 2026-12-14 (1029 KB, 63 chunks; replaces 0.21), not installed: the battery run on 0.19 is still going.
+- **A-GPS:** once per run in an awake mode, with no fix yet and the data link up, `AT+CAGPS` asks the modem for assistance data (`GNSS_AGPS`, `AGPS_TIMEOUT_S`). Not yet seen working on this board: the full reply is logged (`[gnss] A-GPS ok/failed after Ns without a fix: ...`), and a plain ERROR stops it until the next boot. A few KB of mobile data per trip.
+- **Gentler watchdog before the first fix:** while the receiver reports itself on (`AT+CGNSSPWR?`), a cold start is left searching up to 15 min (`GNSS_COLD_WATCHDOG_S`) instead of being restarted every 3 min. After a fix, or if the modem reports GPS power off (as after a modem reset), the 3 min watchdog works as before.
+- **GPS and modem stats on history rows:** `ttffS` (first fix this long after GPS on), `gpsWaitS` (GPS on this long without any fix), `gnssR` (GPS restarts), `modemR` (modem restarts it did by itself, seen from its `RDY` / `*ATREADY` boot banner), `agps` (`ok` / `failed`). Only on each report's own row, not on rows sent late from the buffer.
+- **End-of-trip summary and log upload:** when tracking ends the log gets one line, `[trip] GPS first fix after N s / no fix in N s, N GPS restarts, N modem restarts, A-GPS ..., battery N mV`. The log is uploaded after the final report if GPS ran 5 min or more without a fix (`NOFIX_LOG_MIN_S`) or the modem restarted by itself.
+
+**To test (bench):** cold boot, shake to start tracking, and look for the A-GPS line in the log (Debug panel → upload log) and `gpsWaitS` / `ttffS` on the history rows. Then a short drive with the board in the same box: compare the first fix time with 11-23's 16 min.
