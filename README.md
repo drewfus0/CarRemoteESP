@@ -2,7 +2,7 @@
 
 A telematics and remote lock/unlock unit for a 2011 Honda CR-Z, built on a **Waveshare ESP32-S3-SIM7670G-4G** board (ESP32-S3R8 + SIM7670G Cat-1 modem + GNSS) with a Lemon Mobile IoT SIM. It reports position, cabin temperature and battery to **Firebase Realtime Database**, and a static web page (Firebase Hosting, `carremote-crz.web.app`) shows it on a map and sends commands. Lock/unlock will work by pressing the buttons of a spare Honda remote (transponder removed) through PhotoMOS relays, and only with commands signed in the browser.
 
-**Current firmware:** `phase2.5-0.19` (see `firmware/src/app/config.h`). **Current phase:** finishing Phase 2 (power) and 2.5 (improvements); Phase 3 (fob) is next.
+**Current firmware:** `phase2.5-0.20` in the code and published for OTA; the board still runs `phase2.5-0.19` until the battery run ends (see `firmware/src/app/config.h`). **Current phase:** finishing Phase 2 (power) and 2.5 (improvements); Phase 3 (fob) is next.
 
 ## Repository layout
 
@@ -66,13 +66,14 @@ Board setup for low sleep current: DIP switches **CAM, HUB, 4G off; USB on**, ca
 - **Phase 2.5 improvements, all built and bench-tested:** LED off in sleep and colour per phase (0.18), trip state survives power loss, cabin heat alert, board heat protection, debug commands (diag, reboot, log, fakes, resetdata, wifiscan), instant commands while moving, Wi-Fi check-ins with verified TLS and cellular fallback, RTC remote log with crash upload, OTA with rollback, settings mirrored to `/config`, debug "live" mode on external power, GPS and modem-restart watchdogs (0.16–0.17).
 - **Test tooling:** `ppk_log.py` with ampere mode, phase markers on the PPK2 logic port (0.19), Raspberry Pi trip logger service.
 - **Battery run on a tested 2000 mAh cell (2026-12-09/11, PPK2 + Pi):** 356 mAh in 35.9 h, 8.45 mA quiet / 9.9 mA with motion wakes, sleep floor 7.7 mA, no brownouts; ~8.6 days projected on this cell, ~12.8 on 3000 mAh. The Dec 5-8 fast drain (~52 mA) was the board, not the cell. PPK2 logic D0 wire fixed.
+- **Firmware 0.20 (2026-12-13), built and published, not installed or tested yet:** back-off after failed check-ins (120 s doubling up to the mode's interval), `moved_wifi` only when a Wi-Fi scan positively saw home missing, failed check-ins kept in history as `net: "failed"`, stricter motion confirmation (200 mg, 2 samples, 3 events over ≥ 10 s), and confirmed motion at home re-checks Wi-Fi instead of alerting. Details and bench test plan in PHASE2.md.
 - **Trips:** two-day 500 km trip (2026-11-17/19) and a logged evening trip (2026-11-21); fixes from them are in 0.16/0.17.
 
 ### To do
 The direction is set by [docs/NOTES.md](docs/NOTES.md) (2026-12-07 notes and the reviews under them). Tags: **FW** firmware, **WEB** website, **HW** hardware, **CAR** work or measurement in the car.
 
 **Suggested order**
-1. Finish the battery run and fix false motion wakes (power figures everything else depends on).
+1. Finish the battery run, then install and test 0.20 (false motion wakes, back-off); power figures everything else depends on.
 2. Website W1 + W1b (no firmware needed to start).
 3. Position model and hourly GPS (P1–P5) with website W2.
 4. Socket power and voltage sense (C), then the in-car trial.
@@ -81,9 +82,8 @@ The direction is set by [docs/NOTES.md](docs/NOTES.md) (2026-12-07 notes and the
 
 **0. Now: battery and power**
 - [ ] Finish the 2000 mAh cell run to shutdown (~2026-12-16/18; 727 mAh used by 12-13, ~2100 mAh by the gauge) for a measured usable capacity; write it up in PHASE2.md.
-- [ ] **FW** False motion wakes on a still board (3 tracking wakes + 4 short ones in 60 h, ~9–12 mAh each): raise the motion threshold or tighten confirmation, then re-measure.
-- [ ] **FW** Back off after failed check-ins (double up to the normal interval) instead of retrying every 120 s; each failed LTE try is ~64 s awake, ~1 mAh (2026-12-11).
-- [ ] **FW** No `moved_wifi` from "no network" alone: require a GPS fix away from home, or a Wi-Fi scan that saw other networks but not home (3 false alerts on 2026-12-11).
+- [x] **FW** False motion wakes, back-off after failed check-ins, no `moved_wifi` from "no network" alone: built in 0.20 (above).
+- [ ] Install 0.20 by OTA after the run ends and run its bench tests (PHASE2.md): router off for 3 check-ins → no `moved_wifi`, backed-off retries, `net: failed` rows; desk tap not confirmed; 15 s shake confirmed with no alert at home; short drive raises `moved` within a couple of minutes.
 - [ ] **HW** Decide the cell for the car (tested 2000 mAh now; Molicel P28A or another genuine 3000 mAh for ~12.8 days).
 - [ ] **HW** 470–1000 µF low-ESR capacitor across BAT; shorter, thicker leads on the PPK2 rig.
 - [ ] 7-day battery run without the PPK2.
