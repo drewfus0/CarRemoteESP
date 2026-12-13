@@ -1,0 +1,8 @@
+# Files copied to the Raspberry Pi: keep LF line endings on Windows checkouts.
+*.sh text eol=lf
+*.service text eol=lf
+Caddyfile* text eol=lf
+ppk-web-avahi.xml text eol=lf
+ppk_web.py text eol=lf
+ppk_web.html text eol=lf
+ppk_log.py text eol=lf

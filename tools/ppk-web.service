@@ -1,11 +1,13 @@
-# systemd user service for the PPK2 log viewer on the Pi (next to ppk-trip).
+# systemd user service for the PPK2 log viewer on the Pi (next to ppk-trip), on 127.0.0.1:8080.
+# Caddy (tools/Caddyfile.ppk) serves it on ports 80/443: https://ppk2.drewster.org/ through the
+# playit tunnel (http 80, https 443 passed through) and http://rpi-PPK2.local/ on the network.
+#
 # Install on the Pi (user tester):
-#   scp tools/ppk_web.py tools/ppk_web.html tools/ppk-web.service tester@rpi-PPK2.local:ppk/
-#   ssh tester@rpi-PPK2.local
-#   mkdir -p ~/.config/systemd/user && mv ~/ppk/ppk-web.service ~/.config/systemd/user/
-#   printf 'PPK_WEB_PASSWORD=choose-one\n' > ~/ppk/ppk_web.env && chmod 600 ~/ppk/ppk_web.env
-#   systemctl --user daemon-reload && systemctl --user enable --now ppk-web
-# Listens on 127.0.0.1:8080 only; the playit agent on the Pi tunnels it to the web.
+#   scp tools/ppk_web.py tools/ppk_web.html tools/ppk-web.service tools/ppk-web-avahi.xml tools/Caddyfile.ppk tools/ppk_web_https.sh tester@rpi-PPK2.local:ppk/
+#   printf 'PPK_WEB_PASSWORD=choose-one\n' > ~/ppk/ppk_web.env     (on the Pi)
+#   chmod 600 ~/ppk/ppk_web.env
+#   sudo cp ~/ppk/ppk-web-avahi.xml /etc/avahi/services/ppk-web.service   (mDNS advert)
+#   bash ~/ppk/ppk_web_https.sh     (installs this unit, Caddy and its config)
 [Unit]
 Description=PPK2 log viewer (tables and graphs)
 
