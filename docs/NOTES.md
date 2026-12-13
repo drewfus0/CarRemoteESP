@@ -255,3 +255,12 @@ Yes, its own page. Graphs need width and a few controls, and they'd crowd the ma
 - **Installable:** manifest, icons, a minimal service worker. Notifications for new alerts **only while the page is open** (Settings checkbox, per browser). Push with the page closed is W4 (ntfy).
 - **Parked since:** end of the last real trip; a motion wake that went nowhere isn't a trip. This week has no real trips, only false motion wakes (0.20's stricter motion confirm should cut those).
 - **Checked:** (two-column version) both pages loaded against a local copy of this week's data with a mocked Firebase (no console errors, phone and desktop layouts, trip selection, trip table). **Not checked with the real sign-in or rules** until deployed.
+
+#### W1b built (Claude, 2026-12-13)
+- **`graph.html`:** pick values (grouped; values the page doesn't know yet appear under "Other"), range 6 h / 24 h / 7 d / 30 d / from–to, ◀ ▶ to step, drag across a graph to zoom. View in the URL (`graph.html?v=battRestMv,drainMa&r=7d`). Two units per graph (left/right axes); more units stack below with a shared cursor. Bands: moving, charging (estimated), low battery/shutdown, no data (hatched, lines broken at gaps > 3 h); alert markers along the top and listed below. CSV of the rows in view.
+- **Loading:** a day at a time; finished days cached in the browser (IndexedDB, raw rows, versioned). Over 7 days, values are averaged per 10 min.
+- **Derived values:** charge % from voltage and drain mA (from the change over ~3 h parked × cell capacity), both from `battery.js`, the same helpers the main page uses.
+- **`fields.js`:** one list of history values (label, short label, unit, group, format, CSV name, description, first firmware). Used by the graph page, the trip CSV (new 0.21 columns appended) and the data page's history table. A new firmware field = one line there.
+- **Main page:** tile labels link to the matching graph; "Open in graphs" on the battery chart.
+- **Firmware 0.21:** the six values on each report's own history row (~70 bytes a row: ~10 KB/day parked, ~4 KB per driving hour). Not on rows from failed check-ins sent later: storing them in the RTC buffer overflowed RTC memory by 1.2 KB.
+- **Checked:** against a local copy of this week's data with a mocked Firebase (sample 0.21 values added): 7-day and 30-day views, zoom, URL, data page table, main page links; no console errors. Firmware builds; not run on the board.

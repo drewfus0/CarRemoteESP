@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CR-Z Remote: graphs</title>
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="theme-color" content="#2563eb">
+<link rel="stylesheet" href="https://unpkg.com/uplot@1.6.31/dist/uPlot.min.css"
+      integrity="sha384-IfV0B7MIOYuO95kO9G5ySKPz/85zqFNOAs8iy4tkK5zd9izhJAB8b7lHrwYqqmYE" crossorigin="">
+<link rel="stylesheet" href="style.css">
+<style>
+  .picker { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 4px 16px; }
+  .picker .grp { font-size: 12px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; margin-top: 8px; grid-column: 1 / -1; }
+  .picker label { display: flex; gap: 6px; align-items: baseline; font-size: 14px; }
+  .picker .since { font-size: 11px; color: var(--muted); }
+  .ranges button.on { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
+  input[type=datetime-local] { font: inherit; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--border); background: var(--card); color: var(--text); }
+  #plots { display: grid; gap: 4px; }
+  #plots .plot { min-width: 0; }
+  .uplot { font-family: inherit; }
+  .u-legend { font-size: 12px; color: var(--text); }
+  .u-legend .u-marker { border-radius: 2px; }
+  #hover { font-size: 13px; min-height: 1.4em; font-variant-numeric: tabular-nums; }
+  #alertList { margin: 0; padding-left: 18px; font-size: 13px; }
+  .bandkey { display: flex; flex-wrap: wrap; gap: 12px; font-size: 12px; color: var(--muted); }
+  .bandkey i { display: inline-block; width: 12px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
+</style>
+</head>
+<body>
+<header>
+  <h1><a href="./" class="home">CR-Z Remote</a> · Graphs</h1>
+  <div class="row">
+    <a href="./">Main page</a>
+    <a href="data.html">All data</a>
+    <a href="debug.html">Debug</a>
+    <span id="who" class="muted"></span>
+    <button id="signOut" hidden>Sign out</button>
+  </div>
+</header>
+
+<main>
+  <section id="signedOut" class="card" hidden>
+    <p>Sign in to see the car.</p>
+    <button id="signIn" class="primary">Sign in with Google</button>
+  </section>
+
+  <section id="noAccess" class="card" hidden>
+    <h2>No access yet</h2>
+    <p>This account isn't an owner of <b class="carId"></b>. Its UID: <code id="myUid"></code></p>
+  </section>
+
+  <div id="app" hidden>
+    <section class="card">
+      <div class="row ranges" id="ranges">
+        <button data-r="6h">6 h</button><button data-r="24h">24 h</button><button data-r="7d">7 days</button><button data-r="30d">30 days</button>
+        <button id="back" title="Earlier">◀</button><button id="fwd" title="Later">▶</button>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <label class="row">From <input type="datetime-local" id="fromIn"></label>
+        <label class="row">to <input type="datetime-local" id="toIn"></label>
+        <button id="applyRange">Show</button>
+      </div>
+      <p class="muted" id="rangeNote" style="margin:6px 0 0; font-size:13px">Drag across a graph to zoom in.</p>
+    </section>
+
+    <section class="card">
+      <div id="hover" class="muted"></div>
+      <div id="plots"></div>
+      <div class="bandkey" style="margin-top:6px">
+        <span><i style="background:rgba(37,99,235,.25)"></i>moving</span>
+        <span><i style="background:rgba(21,128,61,.3)"></i>charging / on power (estimated)</span>
+        <span><i style="background:rgba(185,28,28,.25)"></i>low battery / shut down</span>
+        <span><i style="background:repeating-linear-gradient(45deg,#8885 0 2px,transparent 2px 5px)"></i>no data</span>
+        <span><i style="background:#dc2626;width:8px;border-radius:0;clip-path:polygon(0 0,100% 0,50% 100%)"></i>alert</span>
+      </div>
+      <p class="muted" id="dataNote" style="margin:6px 0 0; font-size:13px"></p>
+      <div class="row" style="margin-top:8px"><button id="csv">Download CSV of this view</button></div>
+    </section>
+
+    <section class="card">
+      <h2>Values</h2>
+      <div class="picker" id="picker"></div>
+    </section>
+
+    <section class="card">
+      <h2>Alerts in this view</h2>
+      <ul id="alertList"></ul>
+    </section>
+  </div>
+</main>
+
+<script src="https://unpkg.com/uplot@1.6.31/dist/uPlot.iife.min.js"
+        integrity="sha384-XMP23k7YSCFr13Xrkxh4IO0v1W+8fB6AP+3Vycxphp2Z0V2vocAZHyuGaFCysrtM" crossorigin=""></script>
+<script type="module" src="graph.js"></script>
+</body>
+</html>

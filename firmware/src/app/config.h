@@ -9,7 +9,7 @@
 #define SECRETS_CONFIGURED 0
 #endif
 
-#define FW_VERSION "phase2.5-0.20"
+#define FW_VERSION "phase2.5-0.21"
 
 // States
 //   MOVING    ignition on (page "driving" counts as on), or moved without it (until 10 min after

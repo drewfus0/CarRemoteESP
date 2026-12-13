@@ -59,6 +59,7 @@ pre { font-size: 12px; overflow: auto; max-height: 360px; background: var(--bg);
 .tile.s-ok { border-left-color: var(--ok); }
 .tile.s-warn { border-left-color: var(--warn); }
 .tile.s-bad { border-left-color: var(--bad); }
+.tile a.label { display: block; text-decoration: none; }
 .tile .label { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
 .tile .value { font-size: 21px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .tile .sub { color: var(--muted); font-size: 12px; }

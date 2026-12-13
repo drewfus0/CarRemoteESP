@@ -8,6 +8,7 @@ import {
   getDatabase, ref, onValue, query, orderByKey, startAt, endAt, limitToFirst, limitToLast, off,
 } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-database.js";
 import { firebaseConfig, carId } from "./config.js";
+import { FIELDS, fmtField } from "./fields.js";
 
 const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
@@ -446,13 +447,10 @@ const SECTIONS = [
 const HIST_COLS = [
   ["mode", "State", (v) => el("span", { class: `pill ${v === "moving" || v === "driving" || v === "moved" ? "moving" : v === "shutdown" ? "shutdown" : ""}` }, v)],
   ["lat", "Position", (v, o) => mapLink(v, o.lon)],
-  ["kmh", "Speed", (v) => `${v} km/h`],
-  ["battMv", "Battery", f.mv],
-  ["battPct", "Charge", f.pct],
-  ["cabinC", "Cabin", f.c],
-  ["awakeS", "Awake", (v) => `${v} s`],
+  // Numeric values: labels and formats from fields.js (shared with the graph page).
+  ...FIELDS.filter((x) => !x.derived).map((x) => [x.key, x.short, (v) => fmtField(x.key, v)]),
 ];
-const HIST_KNOWN = new Set(["mode", "lat", "lon", "kmh", "battMv", "battPct", "cabinC", "awakeS", "est", "stale"]);
+const HIST_KNOWN = new Set(["mode", "lat", "lon", "est", "stale", ...FIELDS.map((x) => x.key)]);
 let histDay = startOfDay(new Date());
 let histRef = null;
 const histRange = { first: null, last: null };
@@ -517,11 +515,11 @@ function renderHistDay(pts) {
   const batt = pts.map(([, v]) => v.battMv).filter((x) => x != null);
   const cabin = pts.map(([, v]) => v.cabinC).filter((x) => x != null).map(Number);
   const top = pts.map(([, v]) => v.kmh).filter((x) => x != null);
-  sum.append(el("span", { class: "chip" }, `${pts.length} points`),
+  sum.append(...[el("span", { class: "chip" }, `${pts.length} points`),
     ...Object.entries(modes).map(([m, n]) => el("span", { class: "chip" }, `${m}: ${n}`)),
     batt.length ? el("span", { class: "chip" }, `Battery ${f.mv(Math.max(...batt))} → ${f.mv(batt[batt.length - 1])}`) : null,
     cabin.length ? el("span", { class: "chip" }, `Cabin ${Math.min(...cabin).toFixed(0)}–${Math.max(...cabin).toFixed(0)} °C`) : null,
-    top.length ? el("span", { class: "chip" }, `Top speed ${Math.max(...top)} km/h`) : null);
+    top.length ? el("span", { class: "chip" }, `Top speed ${Math.max(...top)} km/h`) : null].filter(Boolean));
 
   const extraKeys = [...new Set(pts.flatMap(([, v]) => Object.keys(v)).filter((k) => !HIST_KNOWN.has(k)))];
   const head = el("tr", {}, el("th", {}, "Date"), el("th", {}, "Time"), ...HIST_COLS.map(([k, l]) => el("th", {}, l)), el("th", {}, "Note"),

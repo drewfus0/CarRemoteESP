@@ -6,6 +6,11 @@ import {
   db, carId, carPath, $, ago, setText, isMoving, listen, watchCommands, cmdWaiting,
   sendCommand, renderCmdState, initAuth, onStatus, renderFakeBanner, alertText, newestFirst, swReady,
 } from "./common.js";
+import { MOVING, socFromMv, hourlyRestingMv, chargingSpans } from "./battery.js";
+import { FIELDS, fmtField } from "./fields.js";
+
+// Values added to history rows from firmware 0.21; appended to the trip CSV.
+const EXTRA_FIELDS = FIELDS.filter((f) => f.since === "0.21");
 
 const DAY_S = 86400;
 const HISTORY_DAYS = 7;
@@ -42,7 +47,6 @@ let centred = false;
 // A trip is a run of moving points; a gap over TRIP_GAP_S or a parked point ends it.
 const TRIP_GAP_S = 15 * 60;
 const PARKED_LINK_S = 3 * 3600;  // a parked check-in this recent marks where the trip began
-const MOVING = new Set(["moving", "driving", "moved"]);
 const TRIP_COLOURS = ["#2563eb", "#db2777", "#059669", "#d97706", "#7c3aed", "#0891b2"];
 let trips = [];
 let selectedTrip = null;  // index into trips, or null for "last 24 h"
@@ -199,6 +203,7 @@ function tripRows(trip) {
       t: p.t, mode: p.leadIn ? "parked" : p.mode, lat: p.lat, lon: p.lon, step, total: fresh ? total : null,
       kmh: p.kmh ?? (calcKmh != null ? Math.round(calcKmh) : null), kmhCalc: p.kmh == null && calcKmh != null,
       battMv: p.battMv, battRestMv: p.battRestMv ?? p.battMv, battPct: p.battPct, cabinC: p.cabinC, awakeS: p.awakeS, note,
+      raw: p.raw ?? {},
     };
   });
 }
@@ -245,11 +250,13 @@ function renderTripTable() {
 function downloadTripCsv() {
   const trip = selectedTrip === null ? null : trips[selectedTrip];
   if (!trip) return;
-  const head = ["time", "mode", "lat", "lon", "step_km", "total_km", "kmh", "kmh_calculated", "batt_mv", "batt_rest_mv", "batt_pct", "cabin_c", "awake_s", "note"];
+  const head = ["time", "mode", "lat", "lon", "step_km", "total_km", "kmh", "kmh_calculated", "batt_mv", "batt_rest_mv", "batt_pct", "cabin_c", "awake_s", "note",
+    ...EXTRA_FIELDS.map((f) => f.csv)];
   const lines = [head.join(",")];
   for (const r of tripRows(trip)) {
     lines.push([new Date(r.t * 1000).toISOString(), r.mode, r.lat ?? "", r.lon ?? "", fmtNum(r.step, 3), fmtNum(r.total, 3),
-      r.kmh ?? "", r.kmhCalc ? 1 : 0, r.battMv ?? "", r.battRestMv ?? "", r.battPct ?? "", r.cabinC ?? "", r.awakeS ?? "", `"${r.note}"`].join(","));
+      r.kmh ?? "", r.kmhCalc ? 1 : 0, r.battMv ?? "", r.battRestMv ?? "", r.battPct ?? "", r.cabinC ?? "", r.awakeS ?? "", `"${r.note}"`,
+      ...EXTRA_FIELDS.map((f) => fmtField(f.key, r.raw[f.key], false))].join(","));
   }
   const url = URL.createObjectURL(new Blob([lines.join("\n") + "\n"], { type: "text/csv" }));
   const a = document.createElement("a");
@@ -340,34 +347,6 @@ function renderLastSeen() {
     : next > Date.now() ? `next ~${Math.max(1, Math.round((next - Date.now()) / 60000))} min`
     : "check-in due";
   sortTiles();
-}
-
-// State of charge from resting voltage: a typical Li-ion (NMC) curve at light load, down to the
-// firmware's shutdown at 3.35 V = 0 %. The fuel gauge's own % isn't used: after a drive it climbs
-// back by 10-15 % at rest (seen 2026-12-12/13), which a drain fit reads as charging.
-const SOC_CURVE = [[3350, 0], [3600, 5], [3680, 10], [3740, 20], [3770, 30], [3790, 40], [3820, 50],
-  [3870, 60], [3920, 70], [4000, 80], [4100, 90], [4200, 100]];
-function socFromMv(mv) {
-  if (mv <= SOC_CURVE[0][0]) return 0;
-  for (let i = 1; i < SOC_CURVE.length; i++) {
-    const [v1, p1] = SOC_CURVE[i], [v0, p0] = SOC_CURVE[i - 1];
-    if (mv <= v1) return p0 + ((mv - v0) / (v1 - v0)) * (p1 - p0);
-  }
-  return 100;
-}
-
-// One reading per hour: the highest (resting) one. Check-ins that sag under radio load read
-// 50-100 mV low and would otherwise look like drain followed by charging.
-function hourlyRestingMv(rows) {
-  const hours = new Map();
-  for (const p of rows) {
-    if (p.battMv == null) continue;
-    const mv = p.battRestMv ?? p.battMv, h = Math.floor(p.t / 3600);
-    const cur = hours.get(h);
-    if (!cur || mv > cur.mv) hours.set(h, { t: p.t, mv, moving: (cur?.moving ?? false) || MOVING.has(p.mode) });
-    else if (MOVING.has(p.mode)) cur.moving = true;
-  }
-  return [...hours.values()].sort((a, b) => a.t - b.t);
 }
 
 // Drain: a straight-line fit of state of charge over the latest stretch of parked check-ins in the
@@ -523,14 +502,9 @@ function renderBatteryChart() {
     svg.append(svgEl("text", { x: x(t + DAY_S / 2), y: H - 6, "text-anchor": "middle" }, dayFmt(t + 3600)));
   }
 
-  // Charging (estimated): the resting voltage rose by more than 25 mV in an hour or two, or it's
-  // held at full on power.
-  for (let i = 1; i < rows.length; i++) {
-    const a = rows[i - 1], b = rows[i];
-    if (b.t - a.t > 3 * 3600) continue;
-    if (val(b) - val(a) > 25 || (val(a) >= 4200 && val(b) >= 4200)) {
-      svg.append(svgEl("rect", { x: x(a.t), y: T0, width: Math.max(1, x(b.t) - x(a.t)), height: H - T0 - B0, class: "charging" }));
-    }
+  // Charging (estimated, see chargingSpans).
+  for (const c of chargingSpans(rows)) {
+    svg.append(svgEl("rect", { x: x(c.from), y: T0, width: Math.max(1, x(c.to) - x(c.from)), height: H - T0 - B0, class: "charging" }));
   }
   // Moving: ticks along the top.
   for (const p of all) {
@@ -775,7 +749,7 @@ function start() {
       rows.push({
         t: parseInt(c.key, 10), lat: v.lat ?? null, lon: v.lon ?? null, mode: v.mode,
         battMv: v.battMv ?? null, battRestMv: v.battRestMv ?? null, battPct: v.battPct ?? null, cabinC: v.cabinC ?? null,
-        kmh: v.kmh ?? null, awakeS: v.awakeS ?? null, est: !!v.est, stale: !!v.stale,
+        kmh: v.kmh ?? null, awakeS: v.awakeS ?? null, est: !!v.est, stale: !!v.stale, raw: v,
       });
     });
     setHistory(rows);

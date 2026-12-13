@@ -16,6 +16,7 @@
 <header>
   <h1>CR-Z Remote</h1>
   <div class="row">
+    <a href="graph.html">Graphs</a>
     <a href="data.html">All data</a>
     <a href="debug.html">Debug</a>
     <span id="who" class="muted"></span>
@@ -49,17 +50,20 @@
     <!-- 2. Is it OK -->
     <section class="card" id="okCard">
       <div class="tiles" id="tiles">
-        <div class="tile" data-i="0"><div class="label">Device battery</div><div class="value" id="batt">–</div><div class="sub" id="battSub"></div></div>
+        <div class="tile" data-i="0"><a class="label" href="graph.html?v=battRestMv,drainMa&r=7d">Device battery ›</a><div class="value" id="batt">–</div><div class="sub" id="battSub"></div></div>
         <div class="tile" data-i="1"><div class="label">Last check-in</div><div class="value" id="lastSeen">–</div><div class="sub" id="lastSeenSub"></div></div>
-        <div class="tile" data-i="2"><div class="label" id="tempLabel">Cabin</div><div class="value" id="temp">–</div><div class="sub" id="tempSub"></div></div>
+        <div class="tile" data-i="2"><a class="label" href="graph.html?v=cabinC,boardC,rh&r=24h"><span id="tempLabel">Cabin</span> ›</a><div class="value" id="temp">–</div><div class="sub" id="tempSub"></div></div>
         <div class="tile" data-i="3"><div class="label">GPS</div><div class="value" id="gps">–</div><div class="sub" id="gpsSub"></div></div>
-        <div class="tile" data-i="4"><div class="label">Signal</div><div class="value" id="signal">–</div><div class="sub" id="signalSub"></div></div>
-        <div class="tile" data-i="5"><div class="label">Mobile data</div><div class="value" id="data">–</div><div class="sub" id="dataSub"></div></div>
+        <div class="tile" data-i="4"><a class="label" href="graph.html?v=wifiRssi,csq&r=24h">Signal ›</a><div class="value" id="signal">–</div><div class="sub" id="signalSub"></div></div>
+        <div class="tile" data-i="5"><a class="label" href="graph.html?v=dataKB&r=30d">Mobile data ›</a><div class="value" id="data">–</div><div class="sub" id="dataSub"></div></div>
       </div>
     </section>
 
     <section class="card" id="batteryCard">
-      <h2>Device battery, last 7 days</h2>
+      <div class="row" style="justify-content:space-between; margin-bottom:6px">
+        <h2 style="margin:0">Device battery, last 7 days</h2>
+        <a href="graph.html?v=battRestMv,drainMa&r=7d">Open in graphs ›</a>
+      </div>
       <svg id="battChart" viewBox="0 0 640 170" role="img" aria-label="Device battery voltage over the last 7 days"></svg>
       <div class="legend">
         <span><i style="background:var(--text)"></i>resting voltage</span>

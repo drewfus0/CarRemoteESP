@@ -2,7 +2,7 @@
 
 A telematics and remote lock/unlock unit for a 2011 Honda CR-Z, built on a **Waveshare ESP32-S3-SIM7670G-4G** board (ESP32-S3R8 + SIM7670G Cat-1 modem + GNSS) with a Lemon Mobile IoT SIM. It reports position, cabin temperature and battery to **Firebase Realtime Database**, and a static web page (Firebase Hosting, `carremote-crz.web.app`) shows it on a map and sends commands. Lock/unlock will work by pressing the buttons of a spare Honda remote (transponder removed) through PhotoMOS relays, and only with commands signed in the browser.
 
-**Current firmware:** `phase2.5-0.20` in the code and published for OTA; the board still runs `phase2.5-0.19` until the battery run ends (see `firmware/src/app/config.h`). **Current phase:** finishing Phase 2 (power) and 2.5 (improvements); Phase 3 (fob) is next.
+**Current firmware:** `phase2.5-0.21` in the code (0.20 plus more values in history rows); `phase2.5-0.20` published for OTA; the board still runs `phase2.5-0.19` until the battery run ends (see `firmware/src/app/config.h`). **Current phase:** finishing Phase 2 (power) and 2.5 (improvements); Phase 3 (fob) is next.
 
 ## Repository layout
 
@@ -13,7 +13,7 @@ A telematics and remote lock/unlock unit for a 2011 Honda CR-Z, built on a **Wav
 | `firmware/lib/Sim7670/` | Modem driver: AT port, power on/off (GPIO21), LTE attach, GNSS, TLS socket + HTTP/1.1 client |
 | `firmware/include/secrets.example.h` | Template for `secrets.h` (Firebase device user, Wi-Fi networks). `secrets.h` is git-ignored |
 | `firmware/tools/ota_publish.py` | Builds and publishes firmware to `/ota/<car>` for over-the-air update |
-| `web/` | Firebase Hosting site: main page (`public/index.html`, `app.js`), debug page (`debug.html`, `debug.js`), data reference (`data.html`), shared `common.js` / `style.css`, installable-app files (`manifest.webmanifest`, `sw.js`, icons), database rules |
+| `web/` | Firebase Hosting site: main page (`public/index.html`, `app.js`), graphs (`graph.html`, `graph.js`), debug page (`debug.html`, `debug.js`), data reference (`data.html`), field list (`fields.js`), battery estimates (`battery.js`), shared `common.js` / `style.css`, installable-app files (`manifest.webmanifest`, `sw.js`, icons), database rules |
 | `tools/ppk_log.py` | Nordic PPK2 current logger (source meter or ampere mode, phase markers from the logic port). Runs on the PC or on the Pi trip logger |
 | `tools/ppk_web.py` | Web viewer for the PPK2 run CSVs (tables, graphs, live follow); runs on the Pi as `ppk-web`, reached through playit.gg |
 | `docs/` | Design and phase notes (below) |
@@ -116,8 +116,8 @@ The direction is set by [docs/NOTES.md](docs/NOTES.md) (2026-12-07 notes and the
 
 **D. Website (NOTES "website revision")**
 - [x] W1 **WEB** New layout (where / is it OK / what happened / do / settings); Debug panel to `debug.html`; battery days-left and 7-day chart; history pruning (setting, off by default); installable page; several owner accounts. *Built 2026-12-13, not deployed yet.*
-- [ ] W1b **WEB** `graph.html` with a shared `fields.js` (labels, units, formats) used by the graph, trip table, `data.html` and CSV; ranges in the URL; bands for moving/charging/low battery; CSV of what's shown.
-- [ ] W1b **FW** Add `boardC`, `rh`, `wifiRssi`, `csq`, `crate`, `dataKB` to each history row so they can be graphed.
+- [x] W1b **WEB** `graph.html` with a shared `fields.js` (labels, units, formats) used by the graph, trip CSV and `data.html`; ranges in the URL; bands for moving/charging/low battery/no data; alert markers; CSV of what's shown. *Built 2026-12-13.*
+- [x] W1b **FW** `phase2.5-0.21`: `boardC`, `rh`, `wifiRssi`, `csq`, `crate`, `dataKB` on each report's history row. *Built 2026-12-13, not published or installed.* Rows from failed check-ins (sent later) don't carry them: the RTC buffer has no room (120 points; adding them overflowed RTC memory by 1.2 KB).
 - [ ] W2 **WEB** Marker from `status/lastFix` with age and quality; source icons (GPS + accuracy circle, home, cell-area circle); hourly GPS strip (needs P1–P3).
 - [ ] W3 **WEB** Trip list from `/trips`, 1 Hz track on demand with speed shading, live follow while moving, day picker (needs P6–P8).
 - [ ] W4 **WEB** Alerts in one timeline with acknowledge; push settings (needs E1).

@@ -1257,7 +1257,20 @@ static void checkCabinHeat(float c) {
 
 static String e6(int32_t v) { return String(v / 1e6, 6); }
 
-static void addHistory(JsonDocument& doc, const HistPoint& p) {
+// 0.21: more values on the report's own history row, so the page can graph them over time. Not
+// kept in HistPoint: the RTC buffer has no room (120 points), so rows from failed check-ins,
+// sent later, don't have them.
+struct HistExtras {
+  uint32_t dataKB;
+  bool hasCrate;
+  float crate;   // %/h, + charging
+  float boardC;
+  float rh;      // NAN = none
+  int wifiRssi;  // dBm, 0 = not on Wi-Fi
+  int csq;       // 0-31, 99 = not on cellular / unknown
+};
+
+static void addHistory(JsonDocument& doc, const HistPoint& p, const HistExtras* x = nullptr) {
   JsonObject h = doc["history/" + String(p.t)].to<JsonObject>();
   if (p.flags & HP_POS) {
     h["lat"] = serialized(e6(p.latE6));
@@ -1273,6 +1286,13 @@ static void addHistory(JsonDocument& doc, const HistPoint& p) {
   if (p.battMv) h["battMv"] = p.battMv;
   if (p.battRestMv && p.battRestMv != p.battMv) h["battRestMv"] = p.battRestMv;
   if (p.flags & HP_FAILED) h["net"] = "failed";
+  if (!x) return;
+  h["dataKB"] = x->dataKB;
+  if (x->hasCrate) h["crate"] = serialized(String(x->crate, 1));
+  h["boardC"] = serialized(String(x->boardC, 1));
+  if (!isnan(x->rh)) h["rh"] = serialized(String(x->rh, 0));
+  if (x->wifiRssi) h["wifiRssi"] = x->wifiRssi;
+  if (x->csq != 99) h["csq"] = x->csq;
 }
 
 // This run's history point: battery and temperature always; position only once we've had a fix
@@ -1428,7 +1448,11 @@ static bool report(bool pollCmd) {
   if (now) cur = makePoint(now, hasBatt, mv, pct, hasCabin, cabinC);
   int backlog = min<int>(rtc.histCount, HIST_BATCH);
   for (int i = 0; i < backlog; i++) addHistory(doc, rtc.hist[(rtc.histHead + i) % HIST_BUF]);
-  if (now) addHistory(doc, cur);
+  if (now) {
+    HistExtras x{dataBytesEstimate() / 1024, pw.hasCrate, pw.crate, boardC(isAwakeMode(mode)),
+                 hasCabin ? rh : NAN, onWifi ? wifilink::rssi() : 0, onWifi ? 99 : net.csq};
+    addHistory(doc, cur, &x);
+  }
   s["histQueued"] = rtc.histCount - backlog;
   if (now) {
     for (int i = 0; i < alertCount; i++) {
