@@ -9,7 +9,7 @@
 #define SECRETS_CONFIGURED 0
 #endif
 
-#define FW_VERSION "phase2.5-0.22"
+#define FW_VERSION "phase2.5-0.23"
 
 // States
 //   MOVING    ignition on (page "driving" counts as on), or moved without it (until 10 min after
@@ -69,6 +69,7 @@ constexpr uint32_t GNSS_COLD_WATCHDOG_S = 900;
 // A-GPS (0.22): once per run in an awake mode, with no fix yet and the data link up, ask the
 // modem to download assistance data (AT+CAGPS). A few KB of mobile data per trip. Not yet seen
 // working on this board: the reply is logged, and an ERROR stops it until the next boot.
+// Asked again after a modem restart we didn't ask for, while there's no fix yet (0.23).
 constexpr bool GNSS_AGPS = true;
 constexpr uint32_t AGPS_TIMEOUT_S = 30;
 // A trip that had GPS on this long without one fix, or a modem restart we didn't ask for,

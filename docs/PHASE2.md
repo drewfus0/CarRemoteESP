@@ -292,3 +292,6 @@ Built and published for OTA on 2026-12-14 (1029 KB, 63 chunks; replaces 0.21), n
 - **End-of-trip summary and log upload:** when tracking ends the log gets one line, `[trip] GPS first fix after N s / no fix in N s, N GPS restarts, N modem restarts, A-GPS ..., battery N mV`. The log is uploaded after the final report if GPS ran 5 min or more without a fix (`NOFIX_LOG_MIN_S`) or the modem restarted by itself.
 
 **To test (bench):** cold boot, shake to start tracking, and look for the A-GPS line in the log (Debug panel → upload log) and `gpsWaitS` / `ttffS` on the history rows. Then a short drive with the board in the same box: compare the first fix time with 11-23's 16 min.
+
+### Firmware `phase2.5-0.23` (2026-12-14): A-GPS again after a modem restart
+Published for OTA (1029 KB, 63 chunks; replaces 0.22), not installed. A modem restart it didn't ask for (seen from its boot banner) most likely loses the A-GPS data and the satellites found so far, so A-GPS is requested again once the link is back, even after earlier fixes. A modem that answered ERROR stays skipped. How long SIMCom's A-GPS data stays valid isn't documented; other vendors' online assistance lasts about 2-4 h, enough for one trip.

@@ -165,6 +165,7 @@ static uint32_t gnssFirstOnMs = 0;  // millis() when GNSS was first switched on 
 static uint16_t ttffS = 0;          // time to this run's first fix, from gnssFirstOnMs (0 = none yet)
 static uint8_t agpsState = 0;       // A-GPS this run: 0 not tried, 1 ok, 2 failed
 static bool agpsUnsupported = false;  // the modem answered ERROR: don't ask again this boot
+static uint32_t agpsSinceMs = 0;    // a fix after this makes A-GPS unnecessary (last modem restart)
 static uint32_t modemOnMs = 0;    // millis() when GPIO21 last powered the modem
 static int restMv = 0;            // battery mV for mode decisions (see decisionMv)
 static bool modemReady = false;  // UART open and modem answering
@@ -782,7 +783,8 @@ static uint32_t gpsWaitS() {
 // Once per run, only while there's no fix yet. The reply format isn't confirmed on this board,
 // so the whole answer goes to the log.
 static void tryAgps() {
-  if (!GNSS_AGPS || agpsState || agpsUnsupported || !gnssOn || !networkUp || lastFixMs) return;
+  if (!GNSS_AGPS || agpsState || agpsUnsupported || !gnssOn || !networkUp) return;
+  if (lastFixMs && lastFixMs >= agpsSinceMs) return;  // a fix since the modem last (re)started
   String r;
   bool ok = at.cmd("AT+CAGPS", &r, AGPS_TIMEOUT_S * 1000UL);
   if (ok && r.indexOf("AGPS") < 0) {  // OK first, the result as a separate line later
@@ -859,6 +861,10 @@ static void checkModemReboot() {
   networkUp = false;
   rtc.modemRadioOff = false;
   gnssOn = false;
+  // A restart most likely loses the A-GPS data and satellites found so far: ask again once the
+  // link is back, even after earlier fixes (0.23). A modem that answered ERROR stays skipped.
+  agpsState = 0;
+  agpsSinceMs = millis() ? millis() : 1;
   if (isAwakeMode(mode)) setGnss(true);
 }
 
