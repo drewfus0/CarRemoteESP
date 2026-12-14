@@ -2,7 +2,7 @@
 
 A telematics and remote lock/unlock unit for a 2011 Honda CR-Z, built on a **Waveshare ESP32-S3-SIM7670G-4G** board (ESP32-S3R8 + SIM7670G Cat-1 modem + GNSS) with a Lemon Mobile IoT SIM. It reports position, cabin temperature and battery to **Firebase Realtime Database**, and a static web page (Firebase Hosting, `carremote-crz.web.app`) shows it on a map and sends commands. Lock/unlock will work by pressing the buttons of a spare Honda remote (transponder removed) through PhotoMOS relays, and only with commands signed in the browser.
 
-**Current firmware:** `phase2.5-0.24` (fixes from the 12-14 trip: Wi-Fi sag in battery decisions, weak home Wi-Fi counts as leaving, log upload after a late first fix), published for OTA 2026-12-14, not installed; the board runs `phase2.5-0.23` (A-GPS, gentler GPS watchdog; see PHASE2.md and `firmware/src/app/config.h`). **Current phase:** finishing Phase 2 (power) and 2.5 (improvements); Phase 3 (fob) is next.
+**Current firmware:** `phase2.5-0.25` (state kept through a brownout reset), published for OTA 2026-12-14, not installed; the board runs `phase2.5-0.24` (installed 12-14 by cellular OTA: no false lowbatt from Wi-Fi sag, weak home Wi-Fi counts as leaving, log upload after a late first fix). See PHASE2.md and `firmware/src/app/config.h`. **Current phase:** finishing Phase 2 (power) and 2.5 (improvements); Phase 3 (fob) is next.
 
 ## Repository layout
 
@@ -83,7 +83,9 @@ The direction is set by [docs/NOTES.md](docs/NOTES.md) (2026-12-07 notes and the
 **0. Now: battery and power**
 - [ ] Finish the 2000 mAh cell run to shutdown (~2026-12-16/18; 727 mAh used by 12-13, ~2100 mAh by the gauge) for a measured usable capacity; write it up in PHASE2.md.
 - [x] **FW** False motion wakes, back-off after failed check-ins, no `moved_wifi` from "no network" alone: built in 0.20 (above).
-- [ ] **FW 0.24** Install (published 2026-12-14); on the next drive check: no `lowbatt` from a Wi-Fi wake, `[motion] home Wi-Fi weak` and tracking within ~1 min of leaving, log uploaded with "trip with late GPS fix" if the first fix takes 5 min or more.
+- [ ] **FW 0.25** Install (published 2026-12-14); after the next brownout check the log for `[boot] brownout: state kept` and that tracking carried on.
+- [ ] **HW** Brownouts at modem power-on with the PPK2 in series (3 on the 12-14 trip home, cell ~3.70 V): fit a 470-1000 µF low-ESR capacitor across BAT; check whether they happen without the PPK2.
+- [ ] **FW 0.24** Installed 2026-12-14; on the next drive check: no `lowbatt` from a Wi-Fi wake, `[motion] home Wi-Fi weak` and tracking within ~1 min of leaving, log uploaded with "trip with late GPS fix" if the first fix takes 5 min or more.
 - [ ] Slow first GPS fix even with A-GPS (7.4 min on 12-14): bench cold starts with and without A-GPS; maybe a GPS refresh every few hours when parked away from home (PHASE2.md, 12-14 trip).
 - [ ] Install 0.21 (includes 0.20) by OTA after the run ends and run its bench tests (PHASE2.md): router off for 3 check-ins → no `moved_wifi`, backed-off retries, `net: failed` rows; desk tap not confirmed; 15 s shake confirmed with no alert at home; short drive raises `moved` within a couple of minutes.
 - [ ] **HW** Decide the cell for the car (tested 2000 mAh now; Molicel P28A or another genuine 3000 mAh for ~12.8 days).

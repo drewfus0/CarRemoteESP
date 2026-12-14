@@ -14,6 +14,7 @@
 #include <driver/rtc_io.h>
 #include <esp_sleep.h>
 #include <esp_task_wdt.h>
+#include <sys/time.h>
 
 #include "config.h"
 #include "firebase.h"
@@ -138,13 +139,16 @@ struct RtcState {
     char action[16];
     char result[96];
   } ack;
+  // 0.25: kept through a brownout reset, which keeps RTC memory but loses the clock.
+  uint32_t clockEpoch;   // the clock at this run's start and at modem power-on
+  uint8_t movedPending;  // a moved alert queued but not sent yet (MOVED_* below)
 };
 static_assert(HIST_BUF <= 255, "histHead/histCount are uint8_t");
 // NOINIT: kept through software restarts too (live mode, reboot, OTA), not only deep sleep.
 // RTC_DATA_ATTR would be reloaded from the image on every restart. Power-on: garbage, caught by
 // the magic check. After a crash it is reset anyway (setup), in case it caused the crash.
 RTC_NOINIT_ATTR static RtcState rtc;
-static constexpr uint32_t RTC_MAGIC = 0xCA7C0DEE;  // bump when RtcState changes
+static constexpr uint32_t RTC_MAGIC = 0xCA7C0DEF;  // bump when RtcState changes
 static constexpr uint32_t TRIP_VERSION = 1;
 
 static Mode mode = Mode::Parked;
@@ -598,12 +602,17 @@ static uint32_t dataBytesEstimate() {
 static uint32_t wifiBytes() { return rtc.counters.wifiBytes + wifiHttps.bytesSent + wifiHttps.bytesRecv; }
 
 // Raise a "moved" alert unless one went out recently.
+// Moved alerts kept in RTC until sent, so a brownout before the report doesn't lose one (0.25).
+static const char* const MOVED_TYPES[] = {nullptr, "moved", "moved_gps", "moved_wifi"};
+
 static void movedAlert(const char* type) {
   uint32_t now = nowEpoch();
   if (!now || alertQueued("moved") || alertQueued("moved_gps") || alertQueued("moved_wifi")) return;
   if (rtc.trip.lastMovedAlertEpoch && now - rtc.trip.lastMovedAlertEpoch < MOVED_ALERT_QUIET_S) return;
   addAlert(type);
   rtc.trip.lastMovedAlertEpoch = now;
+  for (uint8_t i = 1; i < 4; i++)
+    if (!strcmp(type, MOVED_TYPES[i])) rtc.movedPending = i;
 }
 
 // ---------------------------------------------------------------------------
@@ -650,6 +659,7 @@ static bool modemUp() {
   uint32_t t0 = millis();
   if (rtc.modemPwr == MP_GPIO) {
     if (!modemPoweredHere) {
+      if (uint32_t n = nowEpoch()) rtc.clockEpoch = n;  // power-on is where brownouts hit (0.25)
       modemPin(true);
       modemPoweredHere = true;
       modemOnMs = millis() ? millis() : 1;
@@ -1563,7 +1573,10 @@ static bool report(bool pollCmd) {
     cur.flags |= HP_FAILED;
     keepPoint(cur);
   }
-  if (ok && now) alertCount = 0;
+  if (ok && now) {
+    alertCount = 0;
+    rtc.movedPending = 0;
+  }
   if (ok) {
     checkRestoredAge();
     saveTrip();
@@ -1994,14 +2007,31 @@ void setup() {
 
   bool crashed = resetReason == ESP_RST_PANIC || resetReason == ESP_RST_INT_WDT || resetReason == ESP_RST_TASK_WDT ||
                  resetReason == ESP_RST_WDT || resetReason == ESP_RST_BROWNOUT;
+  // 0.25: a brownout is the supply dipping (modem power-on on a tired cell), not bad state, so
+  // the RTC state is kept: the trip, the motion wake's tracking window, queued history and the
+  // Wi-Fi skip. 12-14: three brownouts at the start of a drive each restarted it as parked, with
+  // no moved alert, and tracking began ~4 min late.
+  bool keepState = resetReason == ESP_RST_BROWNOUT && rtc.magic == RTC_MAGIC;
   // Power-on (or after a crash, in case bad state caused it): start fresh, then restore what
   // flash kept. Deep sleep and software restarts keep the RTC state.
-  if (rtc.magic != RTC_MAGIC || crashed) {
+  if (rtc.magic != RTC_MAGIC || (crashed && !keepState)) {
     memset(&rtc, 0, sizeof(rtc));
     rtc.magic = RTC_MAGIC;
     rtc.lastMode = (uint8_t)Mode::Parked;
     restoreFromFlash();
   }
+  if (keepState) {
+    // The clock restarts at 0: put back the last known time (off by this run's awake time at
+    // most) until the next server reply sets it properly.
+    if (!nowEpoch() && rtc.clockEpoch > 1700000000) {
+      timeval tv{(time_t)rtc.clockEpoch, 0};
+      settimeofday(&tv, nullptr);
+    }
+    if (rtc.movedPending < 4 && MOVED_TYPES[rtc.movedPending]) addAlert(MOVED_TYPES[rtc.movedPending]);
+    LOG("[boot] brownout: state kept, clock %s, %s\n", nowEpoch() ? "restored" : "unknown",
+        rtc.movedPending ? "moved alert re-queued" : "no alert pending");
+  }
+  if (uint32_t n = nowEpoch()) rtc.clockEpoch = n;
   // A live (fake sleep) run restarted to "wake": treat it as the wake it stands for.
   if (rtc.fakeWake && resetReason == ESP_RST_SW) {
     fakeWoke = true;
