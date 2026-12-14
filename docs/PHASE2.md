@@ -271,6 +271,22 @@ Three more Pi power cuts (12-11 17:03-22:00, 12-12 08:22-17:43, plus a ~2 min re
 
 **Next:** unchanged. Run to shutdown (now ~12-16 to 18) for the measured usable capacity.
 
+### Update: 2026-12-13 to 14, and firmware 0.23 installed mid-run
+Two more Pi power cuts: 12-13 05:07-15:28 (10.4 h) and 12-14 02:01-02:12 (the Pi rebooted; `ppk_log.py` now writes full dates in `wall`). The board cold-booted after each; no charge is drawn while it's off.
+
+| Segment (on battery) | Logged | Charge | Average | What happened |
+|---|---|---|---|---|
+| 12-09 15:58 → 12-13 02:06 | 59.7 h | 727 mAh | 12.2 mA | Above |
+| 12-13 02:06 → 12-14 09:57 | 21.3 h | 199 mAh | 9.3 mA (quiet 8.05) | 12-13 22:03 `moved`: the board moved around at home, ~10 min tracking on cellular, 14.3 mAh |
+| **Total to 12-14 09:57** | **81.0 h** | **926 mAh** | **11.4 mA** | |
+
+- **Cell:** 3.795 V resting, gauge 39 %; the page's voltage curve gives ~42 %. ~90 % → ~40 % over 926 mAh puts the cell at **~1900-2000 mAh to the 3.35 V shutdown**, so ~800 mAh left: ~3.7-4 days at 8.6-9.3 mA (shutdown ~12-17 evening to 12-18 if the Pi stays up).
+- **Sleep floor** 8.08 mA at 3.80 V (7.63 at 4.11 V), still constant power.
+- **Sag under LTE:** 3.49 V while resting at 3.85 V (~350 mV). Near the end (rest ~3.70 V) that reaches the 3.35 V shutdown; `BATT_SAG_CONFIRM_S` should stop an early shutdown, and the last day will test it.
+- **Correction:** the 12-12 21:57-23:07 activity was a drive to the supermarket, not handling (see the 0.22 section: no GPS fix).
+
+**Firmware 0.23 installed 2026-12-14 10:53:42-10:54:16 over Wi-Fi** (from the Debug panel; download and flash 28 s, 0.76 mAh, the whole check-in under 1 mAh; reset reason 3, software restart; `otaStatus` confirmed). The run's goal is the usable capacity, which the PPK2 total measures whatever the firmware. What changes on the bench is motion only (0.20: 200 mg, 2 samples, 10 s span, Wi-Fi check before a `moved` alert at home), so false tracking wakes (~10-14 mAh each, about one a day on 0.19) should stop. Sleep, check-in intervals and the battery limits (3.55 V low, 3.35 V shutdown) are the same as 0.19. Compare averages before and after 10:54 with that in mind. First check-in on 0.23 at 11:03:58: Wi-Fi, 2 s awake, 3.791 V, nothing queued, no alerts. First 11 min after the install: 8.4 mA average, floor 8.11 mA (8.08 mA before), so sleep is unchanged. (During the flash the cell read 3.64-3.70 V under load.)
+
 
 ## Firmware `phase2.5-0.20` (2026-12-13): fixes from the 2000 mAh battery run
 Built (`pio run -e app`), not installed yet: the battery run on 0.19 is still going.
