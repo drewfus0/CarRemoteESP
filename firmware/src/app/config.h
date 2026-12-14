@@ -9,7 +9,7 @@
 #define SECRETS_CONFIGURED 0
 #endif
 
-#define FW_VERSION "phase2.5-0.23"
+#define FW_VERSION "phase2.5-0.24"
 
 // States
 //   MOVING    ignition on (page "driving" counts as on), or moved without it (until 10 min after
@@ -51,7 +51,10 @@ constexpr uint32_t MOTION_CONFIRM_S = 30;
 constexpr uint32_t MOTION_CONFIRM_SPAN_S = 10;
 // Confirmed motion with home Wi-Fi still connected: no alert, normal check-in, then look again
 // this soon. A car driving away is out of range by then (0.20).
-constexpr uint32_t MOTION_HOME_RECHECK_S = 120;
+constexpr uint32_t MOTION_HOME_RECHECK_S = 60;  // 120 until 0.23
+// ...and a home signal weaker than this counts as leaving, not home (0.24; parked in the garage
+// it reads -60 to -71 dBm, driving off on 12-14 it was -84 then -79).
+constexpr int MOTION_HOME_WEAK_RSSI = -78;
 // The accelerometer only signals motion that stays over the threshold this many samples in a
 // row (10 Hz, so 1 = over 100 ms), so a single knock doesn't wake the board at all. Tune in the car.
 constexpr uint8_t MOTION_DURATION_SAMPLES = 2;  // 1 (100 ms) until 0.19
@@ -73,7 +76,7 @@ constexpr uint32_t GNSS_COLD_WATCHDOG_S = 900;
 constexpr bool GNSS_AGPS = true;
 constexpr uint32_t AGPS_TIMEOUT_S = 30;
 // A trip that had GPS on this long without one fix, or a modem restart we didn't ask for,
-// uploads the device log when it ends (0.22).
+// uploads the device log when it ends (0.22), and so does a first fix that came this late (0.24).
 constexpr uint32_t NOFIX_LOG_MIN_S = 300;
 constexpr uint32_t HIST_STALE_S = 180;           // history: a last fix older than this is "stale"
 constexpr uint32_t GNSS_FIX_TIMEOUT_S = 45;     // parked check-in: give up on a fix after this

@@ -163,6 +163,7 @@ static uint16_t gnssRestarts = 0; // GPS watchdog restarts this run
 static uint16_t modemReboots = 0; // modem restarts we didn't ask for, this run
 static uint32_t gnssFirstOnMs = 0;  // millis() when GNSS was first switched on this run
 static uint16_t ttffS = 0;          // time to this run's first fix, from gnssFirstOnMs (0 = none yet)
+static uint16_t agpsAtS = 0;        // A-GPS answered this long after GPS first came on (0.24)
 static uint8_t agpsState = 0;       // A-GPS this run: 0 not tried, 1 ok, 2 failed
 static bool agpsUnsupported = false;  // the modem answered ERROR: don't ask again this boot
 static uint32_t agpsSinceMs = 0;    // a fix after this makes A-GPS unnecessary (last modem restart)
@@ -532,7 +533,11 @@ static int decisionMv() {
   if (!mv || fakeBattActive()) return mv;
   static uint32_t lowSinceMs = 0;
   static int windowMax = 0;
-  if (!modemLoaded() || !restMv || mv >= restMv) {
+  // 0.24: Wi-Fi sags the cell too (3.53 V read at a 12-14 motion wake, resting ~3.70 V, gave a
+  // false lowbatt that also stopped movement tracking). setup() takes the first reading before
+  // any radio is on, so restMv starts from a resting value.
+  bool loaded = modemLoaded() || wifilink::up();
+  if (!loaded || !restMv || mv >= restMv) {
     restMv = mv;
     lowSinceMs = 0;
     return mv;
@@ -755,7 +760,17 @@ static bool homeWifiNow() {
   if (!wifilink::configured() || !wifilink::lastWasHome()) return false;
   led(Led::Wifi);
   if (!wifilink::connect(8000)) return false;
-  if (wifilink::onHome()) return true;
+  if (wifilink::onHome()) {
+    int rssi = wifilink::rssi();
+    // 0.24: a car driving off still hears home for a minute or two (-84 / -79 dBm on 12-14,
+    // parked it reads -60 to -71), so a weak home signal counts as leaving.
+    if (rssi && rssi < MOTION_HOME_WEAK_RSSI) {
+      LOG("[motion] home Wi-Fi weak (%d dBm): treating as leaving\n", rssi);
+      wifilink::off();
+      return false;
+    }
+    return true;
+  }
   wifilink::off();  // on some other network: not home, and tracking runs on cellular
   return false;
 }
@@ -796,6 +811,7 @@ static void tryAgps() {
   r.trim();
   bool success = ok && r.indexOf("success") >= 0;
   agpsState = success ? 1 : 2;
+  agpsAtS = gnssFirstOnMs ? (uint16_t)min<uint32_t>((millis() - gnssFirstOnMs) / 1000, 65535) : 0;
   if (!ok && r.indexOf("ERROR") >= 0 && r.indexOf("CME") < 0) agpsUnsupported = true;
   LOG("[gnss] A-GPS %s after %lus without a fix: %s\n", success ? "ok" : "failed", gpsWaitS(),
       r.length() ? r.c_str() : "(no reply)");
@@ -2009,6 +2025,7 @@ void setup() {
   if (const char* a = ota::begin()) addAlert(a);
 
   sensors.begin();
+  decisionMv();  // 0.24: resting battery reading, before Wi-Fi or the modem load the cell
 
   // Woken by a pin that isn't actually asserted: spurious (noise, floating input). Go straight
   // back to sleep without touching the network, so a fault can't turn into a data-burning loop.
@@ -2112,12 +2129,16 @@ void loop() {
       // and upload the log when the trip had no fix or the modem restarted by itself.
       uint32_t waitS = gpsWaitS();
       String gps = ttffS ? "first fix after " + String(ttffS) + " s" : "no fix in " + String(waitS) + " s";
+      String agps = agpsState == 1 ? "ok at " + String(agpsAtS) + " s"
+                    : agpsState == 2 ? "failed at " + String(agpsAtS) + " s" : String("not used");
       LOG("[trip] GPS %s, %u GPS restarts, %u modem restarts, A-GPS %s, battery %d mV\n", gps.c_str(),
-          gnssRestarts, modemReboots, agpsState == 1 ? "ok" : agpsState == 2 ? "failed" : "not used",
-          batteryMv());
-      if ((waitS >= NOFIX_LOG_MIN_S || modemReboots) && !logPending) {
+          gnssRestarts, modemReboots, agps.c_str(), batteryMv());
+      // 0.24: a first fix that came late (7 min on 12-14) uploads too
+      bool slowFix = waitS >= NOFIX_LOG_MIN_S || ttffS >= NOFIX_LOG_MIN_S;
+      if ((slowFix || modemReboots) && !logPending) {
         logPending = true;  // sent after the report below (runDeferred)
-        logReason = waitS >= NOFIX_LOG_MIN_S ? "trip without GPS fix" : "modem restarted on trip";
+        logReason = waitS >= NOFIX_LOG_MIN_S ? "trip without GPS fix"
+                    : ttffS >= NOFIX_LOG_MIN_S ? "trip with late GPS fix" : "modem restarted on trip";
       }
       // let the page see the new mode before sleeping
       if (networkUp && report(true) && rtc.battLow && mode != Mode::Shutdown) rtc.lowBattAlerted = true;
