@@ -226,7 +226,7 @@ function renderTiles() {
   $("tiles").innerHTML = tiles.map(([k, v, sub]) =>
     `<div class="tile"><div class="k">${k}</div><div class="v">${v}</div>${sub ? `<div class="k">${sub}</div>` : ""}</div>`).join("");
   const nf = S.tl.files.length;
-  $("curNote").textContent = `${dayText(S.view[0])} → ${dayText(S.view[1])} · ${nf} file${nf === 1 ? "" : "s"} · ${S.tl.bucket_s <= 0.1001 ? "every 100 ms row (the finest the log keeps)" : `one point per ${durText(S.tl.bucket_s)} (${S.tl.level})`} · drag or scroll to zoom, double-click to zoom out`;
+  $("curNote").textContent = `${dayText(S.view[0])} → ${dayText(S.view[1])} · ${nf} file${nf === 1 ? "" : "s"} · ${S.tl.bucket_s <= 0.1001 ? "every 100 ms row (the finest the log keeps)" : `one point per ${durText(S.tl.bucket_s)} (${S.tl.level})`} · drag or scroll to zoom, middle-drag to pan, double-click to zoom out`;
   $("liveBadge").hidden = !S.tl.live_end;
   const win = `t0=${S.view[0]}&t1=${S.view[1]}`;
   $("dl").innerHTML = `download this view: <a href="/api/csv?${win}&points=${points()}">CSV</a>`;
@@ -486,6 +486,16 @@ function rowAt(t) {
 function onMove(ev) {
   if (!S.tl) return;
   const cv = ev.currentTarget, rect = cv.getBoundingClientRect(), x = ev.clientX - rect.left;
+  if (S.pan) {   // middle-button drag: slide the view along the time axis
+    const p = S.pan, [a, b] = p.view, span = b - a, [lo, hi] = S.tl.range;
+    let d = (p.x0 - x) / (p.w - PAD.l - PAD.r) * span;
+    d = Math.max(lo - a, Math.min(hi - b, d));   // stay within the logged range
+    if (span >= hi - lo) d = 0;
+    S.view = [a + d, b + d];
+    p.moved = p.moved || Math.abs(p.x0 - x) > 2;
+    hideTip(); renderCharts();
+    return;
+  }
   const xs = xScale(cv.clientWidth);
   if (S.drag) S.drag.x1 = Math.max(PAD.l, Math.min(cv.clientWidth - PAD.r, x));
   if (x < PAD.l || x > cv.clientWidth - PAD.r) { hideTip(); renderCharts(); return; }
@@ -535,13 +545,28 @@ for (const id of ["cCur", "cLanes", "cMah"]) {
   const cv = $(id);
   cv.addEventListener("pointermove", onMove);
   cv.addEventListener("pointerleave", () => { hideTip(); if (!S.drag) renderCharts(); });
+  // Middle button: stop the browser's autoscroll so the drag can pan instead.
+  cv.addEventListener("mousedown", (ev) => { if (ev.button === 1) ev.preventDefault(); });
   cv.addEventListener("pointerdown", (ev) => {
     const x = ev.clientX - cv.getBoundingClientRect().left;
     if (x < PAD.l || !S.tl) return;
+    if (ev.button === 1) {
+      ev.preventDefault();
+      S.pan = { x0: x, view: S.view.slice(), w: cv.clientWidth, moved: false };
+      cv.style.cursor = "grabbing";
+      cv.setPointerCapture(ev.pointerId);
+      return;
+    }
+    if (ev.button !== 0) return;   // left button: drag to zoom
     S.drag = { x0: x, x1: x, w: cv.clientWidth };
     cv.setPointerCapture(ev.pointerId);
   });
   cv.addEventListener("pointerup", () => {
+    if (S.pan) {
+      const moved = S.pan.moved; S.pan = null; cv.style.cursor = "";
+      if (moved) setView(S.view[0], S.view[1]);   // load the points for where it ended up
+      return;
+    }
     const d = S.drag; S.drag = null;
     if (!d || Math.abs(d.x1 - d.x0) < 6) { renderCharts(); return; }
     const xs = xScale(d.w);
@@ -679,7 +704,7 @@ setInterval(async () => {
   try {
     if (tick % 3 === 0) await loadRuns();
     const tl = S.tl;
-    if (!$("follow").checked || !tl || !tl.live_end || S.drag || S.busy) return;
+    if (!$("follow").checked || !tl || !tl.live_end || S.drag || S.pan || S.busy) return;
     if (S.view[1] >= tl.live_end - Math.max(60, tl.bucket_s * 2)) {
       const now = Date.now() / 1000, d = Math.max(0, now - tl.live_end);
       // Session/all views grow; fixed-length views slide.
