@@ -177,6 +177,11 @@ static uint32_t fixMs = 0;  // millis() of a fix taken before the clock was set
 static float wakeBoardC = NAN;  // chip temperature at wake, before the modem warms it
 static bool networkUp = false;
 static bool gnssOn = false;
+// Every change of gnssOn goes through here, so the PPK2 GNSS marker (D6) follows it.
+static void setGnssFlag(bool on) {
+  gnssOn = on;
+  statusled::mark(statusled::Mark::Gnss, on);
+}
 static uint32_t gnssOnMs = 0;     // millis() when GNSS was last switched on
 static uint32_t lastFixMs = 0;    // millis() of the latest fresh fix (this run)
 static uint16_t gnssRestarts = 0; // GPS watchdog restarts this run
@@ -697,7 +702,7 @@ static bool modemUp() {
       modemPoweredHere = true;
       modemOnMs = millis() ? millis() : 1;
       rtc.modemRadioOff = false;  // a fresh boot starts with the radio on
-      gnssOn = false;
+      setGnssFlag(false);
       networkUp = false;
       LOG("[modem] power on\n");
     }
@@ -740,7 +745,7 @@ static void modemPowerOff() {
   modemPin(false);
   modemPoweredHere = false;
   modemReady = false;
-  gnssOn = false;
+  setGnssFlag(false);
   networkUp = false;
 }
 
@@ -822,10 +827,10 @@ static void setGnss(bool on) {
   if (on == gnssOn) return;
   if (on && !modemUp()) return;  // powers the modem if needed
   if (!on && !modemReady) {      // modem off: so is its GNSS
-    gnssOn = false;
+    setGnssFlag(false);
     return;
   }
-  gnssOn = modem.gnssPower(on) ? on : gnssOn;
+  setGnssFlag(modem.gnssPower(on) ? on : gnssOn);
   if (on && gnssOn) {
     gnssOnMs = millis();
     if (!gnssFirstOnMs) gnssFirstOnMs = gnssOnMs ? gnssOnMs : 1;
@@ -885,7 +890,7 @@ static void gnssWatchdog() {
   LOG("[gnss] no fix for %lus (%s): restarting GPS\n", (millis() - since) / 1000, r.c_str());
   modem.gnssPower(false);
   delay(500);
-  gnssOn = false;
+  setGnssFlag(false);
   setGnss(true);
   gnssRestarts++;
 }
@@ -919,7 +924,7 @@ static void checkModemReboot() {
   streamTls.reset();
   networkUp = false;
   rtc.modemRadioOff = false;
-  gnssOn = false;
+  setGnssFlag(false);
   // A restart most likely loses the A-GPS data and satellites found so far: ask again once the
   // link is back, even after earlier fixes (0.23). A modem that answered ERROR stays skipped.
   agpsState = 0;

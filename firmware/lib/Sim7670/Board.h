@@ -29,6 +29,10 @@ constexpr int PIN_IGN_SENSE = 8;   // PC817 collector to GPIO, emitter to GND: L
 // Phase markers for the PPK2 logic port (0.19): the status LED phase as a 4-bit code, bit 0 first,
 // so each current sample can be tied to what the firmware was doing (docs/ppk2_logic_pinout.csv).
 constexpr int PIN_PHASE[4] = {14, 39, 41, 42};
+// Radio markers for the PPK2 logic port (next after 0.26): high while that radio is on, so they
+// can overlap the phase code. Header left 20 and left 16; nothing else uses them on V2.
+constexpr int PIN_MARK_GNSS = 1;  // PPK2 D6: modem GNSS powered
+constexpr int PIN_MARK_WIFI = 2;  // PPK2 D7: ESP32 Wi-Fi radio on (connecting, connected or scanning)
 
 // TF card (SDMMC 1-bit), unused: CLK 5, CMD 4, D0 6, CD 46.
 // Camera pins (unused in this project): 7-16, 39, 41, 42, 46 (V2).

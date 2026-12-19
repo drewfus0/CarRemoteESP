@@ -14,6 +14,7 @@ Run it with the project venv: `tools/.venv/Scripts/python tools/ppk_log.py ...`.
   No cell fitted, **USB unplugged** (USB powers the board and hides the battery draw).
 - **Ampere mode** (`--ampere`): PPK2 in series with a real cell.
 - **Logic port** (fw 0.19+): D0-D3 = phase code, D4 = motion INT, D5 = modem RI, VCC to 3V3.
+  After 0.26 also D6 = GNSS on (GPIO1, header left 20), D7 = Wi-Fi on (GPIO2, left 16); CSV columns `gnss_on`, `wifi_on`.
   See `docs/ppk2_logic_pinout.csv`. The D0 (GPIO14) wire has been unreliable, so if phases look
   wrong (codes jumping by 1), suspect D0 first.
 - DIP switches CAM, HUB, 4G off for a real sleep figure (see the `sleep-check` skill).
@@ -39,7 +40,8 @@ Report, for each run:
 - run length, total mAh, average mA, peak mA
 - **sleep floor** (the board's hardware floor is ~7.9 mA; ~8.3 mA parked on Wi-Fi)
 - wakes: count, typical length and charge, and what each wake did (phase codes, from
-  `docs/ppk2_phase_codes.csv`: Boot, Wifi, Lte, Gnss, Send, Ota, Live, Ok, OkCell, Queued, Fail, LowBatt)
+  `docs/ppk2_phase_codes.csv`: Boot, Wifi, Lte, Gnss, Send, Ota, Live, Ok, OkCell, Queued, Fail, LowBatt, and from fw 0.27
+  MotionCheck, Tracking, NoLink)
 - per-phase table: time, mAh, share of the total, peak
 - battery-life estimate: 3000 mAh / average mA, in days (say what cell it assumes)
 

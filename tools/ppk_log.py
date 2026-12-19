@@ -23,8 +23,9 @@ from ppk2_api.ppk2_api import PPK2_MP
 BIN_S = 0.1          # CSV resolution
 # Logic port (fw 0.19+, docs/ppk2_logic_pinout.csv): D0-D3 = status LED phase code, D4 = motion
 # INT (active low), D5 = modem RI (pulses low). docs/ppk2_phase_codes.csv has the codes.
+# D6 = GNSS on, D7 = Wi-Fi radio on (firmware after 0.26; high while on, so they overlap the phase).
 PHASES = ["Off", "Boot", "Wifi", "Lte", "Gnss", "Send", "Ota", "Live", "Ok", "OkCell", "Queued",
-          "Fail", "LowBatt"]
+          "Fail", "LowBatt", "MotionCheck", "Tracking", "NoLink"]   # 13-15: firmware 0.27+
 
 
 def phase_name(code):
@@ -50,14 +51,15 @@ def find_port(port):
 
 def summarise_logic(bins, logic):
     """Time, charge and peak per phase code, plus motion/RI activity. logic[i] matches bins[i]:
-    (phase, int_low, ri_low)."""
-    if not logic or not any(p for p, _, _ in logic):
+    (phase, int_low, ri_low, gnss_on, wifi_on)."""
+    if not logic or not any(l[0] for l in logic):
         print("logic port: no phase codes seen (pins not wired, or firmware before 0.19)")
         return
     per = {}
     entries = {}
     prev = None
-    for (t, m, mx), (p, _, _) in zip(bins, logic):
+    for (t, m, mx), l in zip(bins, logic):
+        p = l[0]
         s = per.setdefault(p, [0.0, 0.0, 0.0])
         s[0] += BIN_S
         s[1] += m * BIN_S / 3600
@@ -79,6 +81,13 @@ def summarise_logic(bins, logic):
             continue
         edges = sum(1 for a, b in zip(vals, vals[1:]) if b and not a)
         print(f"{name}: {edges} low pulses")
+    for name, idx in (("GNSS on (D6)", 3), ("Wi-Fi on (D7)", 4)):
+        on = [(b, l) for b, l in zip(bins, logic) if l[idx]]
+        if not on:
+            print(f"{name}: never on (not wired, or firmware 0.26 or older)")
+            continue
+        mah = sum(b[1] for b, _ in on) * BIN_S / 3600
+        print(f"{name}: on {len(on) * BIN_S:.1f} s, {mah:.3f} mAh drawn while on (whole board)")
 
 
 def summarise(bins, wake_ma, logic=None):
@@ -204,7 +213,8 @@ def main():
     try:
         with open(path, "x", newline="") as fh:
             w = csv.writer(fh)
-            w.writerow(["t_s", "wall", "mean_mA", "max_mA", "phase", "phase_name", "int_low", "ri_low"])
+            w.writerow(["t_s", "wall", "mean_mA", "max_mA", "phase", "phase_name", "int_low", "ri_low",
+                        "gnss_on", "wifi_on"])
             while True:
                 data = ppk.get_data()
                 if data != b"":
@@ -231,8 +241,11 @@ def main():
                         phase = Counter(b & 0x0F for b in pbits).most_common(1)[0][0]
                         int_low = int(not all(b & 0x10 for b in pbits))
                         ri_low = int(not all(b & 0x20 for b in pbits))
+                        # Radio markers: 1 if high at any point in the bin.
+                        gnss_on = int(any(b & 0x40 for b in pbits))
+                        wifi_on = int(any(b & 0x80 for b in pbits))
                         bins.append((bin_end, mean, mx))
-                        logic.append((phase, int_low, ri_low))
+                        logic.append((phase, int_low, ri_low, gnss_on, wifi_on))
                         live.append(mean)
                         mah += mean * BIN_S / 3600
                         bwall = wall - dt.timedelta(seconds=(k - 1 - i) * BIN_S)
@@ -240,7 +253,7 @@ def main():
                         # one timeline; the Pi's clock may still be stale until it syncs.
                         w.writerow([f"{bin_end:.1f}", bwall.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-5],
                                     f"{mean:.3f}", f"{mx:.1f}", phase, phase_name(phase),
-                                    int_low, ri_low])
+                                    int_low, ri_low, gnss_on, wifi_on])
                         bin_end += BIN_S
                     acc = []
                     acc_bits = []

@@ -12,3 +12,6 @@ code,D3,D2,D1,D0,phase,led,meaning
 10,1,0,1,0,Queued,yellow 2 blinks,report failed; point kept for the next one
 11,1,0,1,1,Fail,red 2 blinks,report failed; nothing kept (no clock yet)
 12,1,1,0,0,LowBatt,red 3 quick,going into shutdown sleep (battery low)
+13,1,1,0,1,MotionCheck,(unchanged),fw 0.27+: watching the accelerometer after a motion wake (up to 30 s; before Boot)
+14,1,1,1,0,Tracking,(unchanged),fw 0.27+: awake mode between reports (GNSS and modem on); LED keeps the result colour
+15,1,1,1,1,NoLink,(unchanged),fw 0.27+: check-in got no link (Wi-Fi or LTE); powering down for the back-off sleep

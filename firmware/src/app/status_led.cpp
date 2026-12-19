@@ -36,13 +36,18 @@ const Look LOOKS[] = {
     /* Queued  */ {{20, 20, 0}, {0, 0, 0}, "AA.AA...", false},
     /* Fail    */ {{40, 0, 0}, {0, 0, 0}, "AA.AA...", false},
     /* LowBatt */ {{40, 0, 0}, {0, 0, 0}, "A.A.A...", false},
+    // Phase codes only (statusled::phase); dark if ever passed to set().
+    /* MotionCheck */ {{0, 0, 0}, {0, 0, 0}, "", false},
+    /* Tracking    */ {{0, 0, 0}, {0, 0, 0}, "", false},
+    /* NoLink      */ {{0, 0, 0}, {0, 0, 0}, "", false},
 };
+static_assert(sizeof(LOOKS) / sizeof(LOOKS[0]) == 16, "one look per Led value");
 
 SemaphoreHandle_t lock = nullptr;
 esp_timer_handle_t timer = nullptr;
 Led current = Led::Off;
 uint8_t step = 0;
-volatile bool played = true;  // pattern has run through once
+volatile bool playedOnce = true;  // pattern has run through once
 
 // This board's LED takes red and green the other way round from neopixelWrite's order (drive test
 // 2026-11-13: successful reports showed red, failures green), so swap them here.
@@ -60,7 +65,7 @@ void tick(void*) {
   if (n) {
     step++;
     if (step >= n) {
-      played = true;
+      playedOnce = true;
       if (l.loop) {
         step = 0;
       } else {
@@ -86,6 +91,11 @@ void ensureInit() {
     gpio_hold_dis((gpio_num_t)pin);  // held low through the last deep sleep
     pinMode(pin, OUTPUT);
   }
+  for (int pin : {PIN_MARK_GNSS, PIN_MARK_WIFI}) {
+    gpio_hold_dis((gpio_num_t)pin);
+    pinMode(pin, OUTPUT);
+    digitalWrite(pin, LOW);
+  }
   lock = xSemaphoreCreateMutex();
   esp_timer_create_args_t args = {};
   args.callback = tick;
@@ -106,11 +116,11 @@ void set(Led state) {
   step = 0;
   const Look& l = LOOKS[(int)state];
   if (l.pattern[0]) {
-    played = false;
+    playedOnce = false;
     write(colourAt(l, 0));
     esp_timer_start_periodic(timer, STEP_MS * 1000);
   } else {
-    played = true;
+    playedOnce = true;
     write(l.a);
   }
   xSemaphoreGive(lock);
@@ -118,14 +128,29 @@ void set(Led state) {
 
 Led get() { return current; }
 
+void phase(Led code) {
+  ensureInit();
+  xSemaphoreTake(lock, portMAX_DELAY);
+  writePhase(code);
+  xSemaphoreGive(lock);
+}
+
+bool played() { return playedOnce; }
+
+void mark(Mark which, bool on) {
+  ensureInit();
+  digitalWrite(which == Mark::Gnss ? PIN_MARK_GNSS : PIN_MARK_WIFI, on ? HIGH : LOW);
+}
+
 void holdPhasePins() {
   ensureInit();
   for (int pin : PIN_PHASE) gpio_hold_en((gpio_num_t)pin);
+  for (int pin : {PIN_MARK_GNSS, PIN_MARK_WIFI}) gpio_hold_en((gpio_num_t)pin);
 }
 
 void finish(uint32_t maxMs) {
   uint32_t t0 = millis();
-  while (!played && millis() - t0 < maxMs) delay(STEP_MS / 2);
+  while (!playedOnce && millis() - t0 < maxMs) delay(STEP_MS / 2);
 }
 
 }  // namespace statusled

@@ -276,7 +276,7 @@ src/app/
   sensors.cpp/.h      MAX17048 gauge, SHT40 / BME280 / BMP280, LIS2DH12 motion
   ota.cpp/.h          chunked OTA from RTDB, SHA-256, rollback
   log.cpp/.h          RTC ring-buffer log, uploaded on request or after a crash
-  status_led.cpp/.h   WS2812 colour per phase, phase code on GPIO 14/39/41/42
+  status_led.cpp/.h   WS2812 colour per phase, phase code on GPIO 14/39/41/42, GNSS/Wi-Fi markers on GPIO 1/2
 lib/Sim7670/          AtPort, Modem (GPIO21 power, attach, GNSS), TlsClient (CCH* TLS + HTTP/1.1)
 ```
 Not written yet: `fob`, `security` (signatures), `ble`.

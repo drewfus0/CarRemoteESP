@@ -19,13 +19,26 @@
 // Result patterns play once and then hold their colour; Ota repeats until the state changes.
 // Blink counts differ between ok and fail so they can be told apart without the colour.
 // Each state's number is also written to PIN_PHASE (4 bits) for the PPK2 logic port.
-enum class Led : uint8_t { Off, Boot, Wifi, Lte, Gnss, Send, Ota, Live, Ok, OkCell, Queued, Fail, LowBatt };
+// The last three are phase codes only (statusled::phase), for steps the LED doesn't show:
+//   MotionCheck  13  watching the accelerometer after a motion wake (before Boot)
+//   Tracking     14  awake mode between reports; the LED keeps the last result's colour
+//   NoLink       15  check-in failed to get a link (Wi-Fi and LTE); shutting down for sleep
+enum class Led : uint8_t { Off, Boot, Wifi, Lte, Gnss, Send, Ota, Live, Ok, OkCell, Queued, Fail, LowBatt,
+                           MotionCheck, Tracking, NoLink };
 
 namespace statusled {
 void set(Led state);
 Led get();
+// Writes only the PPK2 phase code, leaving the LED and get() as they are.
+void phase(Led code);
+// True once the current pattern has played through once.
+bool played();
 // Blocks until the current pattern has played through once (or `maxMs`), e.g. before sleep.
 void finish(uint32_t maxMs);
-// Before deep sleep, after set(Led::Off): keep the PPK2 phase pins at 0 instead of floating.
+// PPK2 radio markers (PIN_MARK_GNSS, PIN_MARK_WIFI): high while that radio is on.
+enum class Mark : uint8_t { Gnss, Wifi };
+void mark(Mark which, bool on);
+// Before deep sleep, after set(Led::Off): keep the PPK2 phase and marker pins as they are
+// (0, with the radios off) instead of floating.
 void holdPhasePins();
 }  // namespace statusled

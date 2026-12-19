@@ -11,7 +11,9 @@
   --text-primary: #191919; --text-secondary: #666666;
   --series-1: #257de0; --series-1-soft: rgba(37,125,224,.18);
   --l-awake: #257de0; --l-wifi: #f47230; --l-lte: #00b894; --l-gnss: #f2a600; --l-send: #ee7fac;
-  --l-ota: #6a4ce2; --l-result: #008a17; --l-motion: #ec4647; --l-ri: #666666;
+  --l-ota: #6a4ce2; --l-result: #008a17; --l-motion: #ec4647; --l-modem: #666666;
+  --l-nophase: #8a6d3b; --l-motioncheck: #f08c8c; --l-tracking: #7cc47f;
+  --l-gnss_on: #f2a600; --l-wifi_on: #f47230;
   --live: #008a17; --select: rgba(37,125,224,.12);
 }
 @media (prefers-color-scheme: dark) {
@@ -21,7 +23,9 @@
     --text-primary: #efefef; --text-secondary: #9c9c9c;
     --series-1: #338ced; --series-1-soft: rgba(51,140,237,.22);
     --l-awake: #338ced; --l-wifi: #e76624; --l-lte: #00a888; --l-gnss: #d28e05; --l-send: #e24d8b;
-    --l-ota: #9887ef; --l-result: #0aac23; --l-motion: #eb6263; --l-ri: #9c9c9c;
+    --l-ota: #9887ef; --l-result: #0aac23; --l-motion: #eb6263; --l-modem: #9c9c9c;
+    --l-nophase: #b8945a; --l-motioncheck: #f4a3a3; --l-tracking: #64b968;
+    --l-gnss_on: #d28e05; --l-wifi_on: #e76624;
     --live: #0aac23; --select: rgba(51,140,237,.16);
   }
 }
@@ -170,6 +174,7 @@ async function loadTimeline() {
       if (S.again) continue;
       S.tl = tl;
       S.view = tl.view;
+      hideTip();   // the hovered row belonged to the old points
       $("status").textContent = "";
       render();
     } while (S.again);
@@ -221,7 +226,7 @@ function renderTiles() {
   $("tiles").innerHTML = tiles.map(([k, v, sub]) =>
     `<div class="tile"><div class="k">${k}</div><div class="v">${v}</div>${sub ? `<div class="k">${sub}</div>` : ""}</div>`).join("");
   const nf = S.tl.files.length;
-  $("curNote").textContent = `${dayText(S.view[0])} → ${dayText(S.view[1])} · ${nf} file${nf === 1 ? "" : "s"} · one point per ${durText(S.tl.bucket_s)} (${S.tl.level}) · drag to zoom, double-click to zoom out`;
+  $("curNote").textContent = `${dayText(S.view[0])} → ${dayText(S.view[1])} · ${nf} file${nf === 1 ? "" : "s"} · ${S.tl.bucket_s <= 0.1001 ? "every 100 ms row (the finest the log keeps)" : `one point per ${durText(S.tl.bucket_s)} (${S.tl.level})`} · drag or scroll to zoom, double-click to zoom out`;
   $("liveBadge").hidden = !S.tl.live_end;
   const win = `t0=${S.view[0]}&t1=${S.view[1]}`;
   $("dl").innerHTML = `download this view: <a href="/api/csv?${win}&points=${points()}">CSV</a>`;
@@ -362,6 +367,11 @@ function drawCurrent() {
   g.strokeStyle = css("--series-1"); g.lineWidth = 1.5; g.lineJoin = "round";
   tracePath(g, rows, mid, (r) => yv(r[2]));
   g.stroke();
+  // Single 100 ms rows: mark each one once they're far enough apart to see.
+  if (S.tl.bucket_s <= 0.1001 && rows.length > 1 && (xs.x(rows[1][0]) - xs.x(rows[0][0])) >= 4) {
+    g.fillStyle = css("--series-1");
+    for (const r of rows) { g.beginPath(); g.arc(mid(r), yv(r[2]), 2, 0, Math.PI * 2); g.fill(); }
+  }
   const avg = S.tl.summary.avg_ma;
   if (avg) {
     g.setLineDash([4, 4]); g.strokeStyle = css("--text-secondary"); g.lineWidth = 1;
@@ -378,7 +388,8 @@ function drawCurrent() {
 }
 
 function laneList() {
-  return S.tl.lanes.filter((l) => S.tl.has_logic || l.key === "awake");
+  const radio = (k) => k === "gnss_on" || k === "wifi_on";
+  return S.tl.lanes.filter((l) => radio(l.key) ? S.tl.has_radio : (S.tl.has_logic || l.key === "awake"));
 }
 
 function drawLanes() {
@@ -500,6 +511,26 @@ function onMove(ev) {
 }
 function hideTip() { $("tip").style.display = "none"; S.hoverI = -1; }
 
+// Scroll on the current chart zooms around the pointer (down to 2 s, out to everything logged).
+// The charts redraw at once on the old points; the new ones load when scrolling pauses.
+let wheelT;
+function onWheel(ev) {
+  if (!S.tl || !S.view) return;
+  const cv = ev.currentTarget, x = ev.clientX - cv.getBoundingClientRect().left;
+  if (x < PAD.l || x > cv.clientWidth - PAD.r) return;
+  ev.preventDefault();
+  const xs = xScale(cv.clientWidth), c = xs.t(x), [a, b] = S.view, [lo, hi] = S.tl.range;
+  const f = Math.pow(1.0015, ev.deltaY);       // ~0.83 per wheel notch in, ~1.2 out
+  const span = Math.min(Math.max((b - a) * f, 2), hi - lo);
+  let a2 = c - (c - a) * span / (b - a), b2 = a2 + span;
+  if (a2 < lo) { a2 = lo; b2 = lo + span; }
+  if (b2 > hi) { b2 = hi; a2 = hi - span; }
+  S.mode = "custom"; $("session").value = "custom";
+  S.view = [a2, b2];
+  hideTip(); renderCharts();
+  clearTimeout(wheelT); wheelT = setTimeout(loadTimeline, 200);
+}
+
 for (const id of ["cCur", "cLanes", "cMah"]) {
   const cv = $(id);
   cv.addEventListener("pointermove", onMove);
@@ -518,6 +549,7 @@ for (const id of ["cCur", "cLanes", "cMah"]) {
     if (b - a < 2) { renderCharts(); return; }
     setView(a, b);
   });
+  if (id === "cCur") cv.addEventListener("wheel", onWheel, { passive: false });
   cv.addEventListener("dblclick", () => {
     const [a, b] = S.view, c = (a + b) / 2, half = (b - a) * 2;
     const [lo, hi] = S.tl.range;

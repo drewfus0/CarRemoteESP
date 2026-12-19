@@ -7,6 +7,7 @@
 #include "firebase.h"
 #include "google_roots.h"
 #include "log.h"
+#include "status_led.h"
 
 struct WifiNet {
   const char* ssid;
@@ -72,6 +73,7 @@ void off() {
   curIdx = -1;
   WiFi.disconnect(true, false);
   WiFi.mode(WIFI_OFF);
+  statusled::mark(statusled::Mark::Wifi, false);  // PPK2 D7
 }
 
 bool connect(uint32_t timeoutMs) {
@@ -88,6 +90,7 @@ bool connect(uint32_t timeoutMs) {
   WiFi.persistent(false);
   WiFi.setAutoReconnect(false);
   WiFi.mode(WIFI_STA);
+  statusled::mark(statusled::Mark::Wifi, true);  // PPK2 D7: radio on until off()
 
   // 1. Last good network, straight to its channel and access point.
   if (cache.idx >= 0 && cache.idx < NET_COUNT && cache.channel > 0) {
@@ -151,7 +154,10 @@ bool connect(uint32_t timeoutMs) {
 
 String scanJson() {
   bool wasOff = WiFi.getMode() == WIFI_OFF;
-  if (wasOff) WiFi.mode(WIFI_STA);
+  if (wasOff) {
+    WiFi.mode(WIFI_STA);
+    statusled::mark(statusled::Mark::Wifi, true);
+  }
   int found = WiFi.scanNetworks(false, true, false, 150);
   JsonDocument doc;
   JsonArray arr = doc.to<JsonArray>();
@@ -173,7 +179,10 @@ String scanJson() {
     o["known"] = known;
   }
   WiFi.scanDelete();
-  if (wasOff) WiFi.mode(WIFI_OFF);
+  if (wasOff) {
+    WiFi.mode(WIFI_OFF);
+    statusled::mark(statusled::Mark::Wifi, false);
+  }
   String out;
   serializeJson(doc, out);
   LOG("[wifi] scan: %d networks\n", found);

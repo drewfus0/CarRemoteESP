@@ -35,20 +35,28 @@ from urllib.parse import parse_qs, urlparse
 
 BIN_S = 0.1
 PHASES = ["Off", "Boot", "Wifi", "Lte", "Gnss", "Send", "Ota", "Live", "Ok", "OkCell", "Queued",
-          "Fail", "LowBatt"]
+          "Fail", "LowBatt", "MotionCheck", "Tracking", "NoLink"]   # 13-15: firmware 0.27+
 AWAKE_MA = 20.0          # a 100 ms bin above this counts as awake (sleep floor is ~8 mA)
 # Component lanes. Codes come from the logic port phase (docs/ppk2_phase_codes.csv); the phase is
-# one code at a time, so lanes from it never overlap. "awake" is from the current itself.
+# one code at a time, so lanes from it never overlap. "awake" is from the current itself, and
+# "nophase" is awake time with phase code 0 (a step the firmware doesn't label). Before firmware
+# 0.27 the motion check had no code and the LED's result code (8-11) stayed on while tracking.
 LANES = [
     {"key": "awake", "name": f"Awake (>{AWAKE_MA:.0f} mA)"},
-    {"key": "wifi", "name": "Wi-Fi", "codes": [2]},
-    {"key": "lte", "name": "LTE attach", "codes": [3]},
-    {"key": "gnss", "name": "GNSS", "codes": [4]},
-    {"key": "send", "name": "Send", "codes": [5]},
+    {"key": "nophase", "name": "Awake, no phase"},
+    {"key": "motioncheck", "name": "Motion check", "codes": [13]},
+    {"key": "wifi", "name": "Wi-Fi connect", "codes": [2]},
+    {"key": "lte", "name": "Modem up + LTE", "codes": [3]},
+    {"key": "gnss", "name": "GNSS wait", "codes": [4]},
+    {"key": "send", "name": "Send report", "codes": [5]},
+    {"key": "tracking", "name": "Tracking", "codes": [14]},
     {"key": "ota", "name": "OTA / Live", "codes": [6, 7]},
-    {"key": "result", "name": "Result", "codes": [8, 9, 10, 11, 12]},
+    {"key": "result", "name": "Result (LED)", "codes": [8, 9, 10, 11, 12, 15]},
+    # Radio levels: these can overlap the phase and each other.
+    {"key": "gnss_on", "name": "GNSS on (D6)", "radio": True},    # firmware after 0.26
+    {"key": "wifi_on", "name": "Wi-Fi on (D7)", "radio": True},   # firmware after 0.26
+    {"key": "modem", "name": "Modem on (RI high)"},   # RI is low while the modem is unpowered
     {"key": "motion", "name": "Motion INT low"},
-    {"key": "ri", "name": "Modem RI low"},   # also low while the modem is off
 ]
 RAW_MAX_BUCKET_S = 10    # windows needing coarser points than this use the per-minute index
 SESSION_GAP_S = 24 * 3600  # files further apart than this start a new session (power cuts in a run are shorter)
@@ -62,7 +70,7 @@ AUTH_WINDOW_S = 60       # playit every client is 127.0.0.1), then all logins wa
 HERE = os.path.dirname(os.path.abspath(__file__))
 NAME_RE = re.compile(r"^[\w.-]+\.csv$")
 STAMP_RE = re.compile(r"^(\d{8})-(\d{6})-?(.*)\.csv$")
-INDEX_VERSION = 2
+INDEX_VERSION = 4        # 3: awake-with-no-phase bins; 4: GNSS-on and Wi-Fi-on bins
 
 
 def phase_name(code):
@@ -84,8 +92,9 @@ def local_epoch(day, secs):
 
 def new_minute(k):
     # [k, bins, sum mA, min mA, max mA, awake bins, awake sum, int-low bins, ri-low bins,
-    #  {phase code: [bins, sum mA, max mA]}]
-    return [k, 0, 0.0, math.inf, 0.0, 0, 0.0, 0, 0, {}]
+    #  {phase code: [bins, sum mA, max mA]}, awake bins with phase code 0, GNSS-on bins,
+    #  Wi-Fi-on bins]
+    return [k, 0, 0.0, math.inf, 0.0, 0, 0.0, 0, 0, {}, 0, 0, 0]
 
 
 class Run:
@@ -103,12 +112,15 @@ class Run:
         self.mtime = 0
         self.cols = None
         self.has_logic = False
+        self.has_radio = False   # gnss_on / wifi_on columns (logic D6/D7)
         self.t = array("d")
         self.mean = array("f")
         self.mx = array("f")
         self.phase = array("b")
         self.int_low = array("b")
         self.ri_low = array("b")
+        self.gnss_on = array("b")
+        self.wifi_on = array("b")
         self.minutes = []
         self.last_wall = ""
         self._day = 0.0          # day rollovers seen so far (old time-of-day-only files)
@@ -138,7 +150,9 @@ class Run:
                 return
             self.cols = head.strip().split(",")
             self.has_logic = "phase" in self.cols
-        has_logic = self.has_logic
+            self.has_radio = "wifi_on" in self.cols
+        has_logic, has_radio = self.has_logic, self.has_radio
+        go, wo = self.gnss_on.append, self.wifi_on.append
         t, mean, mx = self.t.append, self.mean.append, self.mx.append
         ph, il, rl = self.phase.append, self.int_low.append, self.ri_low.append
         minutes = self.minutes
@@ -187,6 +201,16 @@ class Run:
                 ph(c); il(i_); rl(r_)
                 rec[7] += i_
                 rec[8] += r_
+                if c == 0 and mv > AWAKE_MA:
+                    rec[10] += 1
+            if has_radio:
+                try:
+                    g_, w_ = int(p[8]), int(p[9])
+                except (ValueError, IndexError):
+                    g_, w_ = 0, 0
+                go(g_); wo(w_)
+                rec[11] += g_
+                rec[12] += w_
                 e = rec[9].get(c)
                 if e is None:
                     e = rec[9][c] = [0, 0.0, 0.0]
@@ -231,7 +255,7 @@ class Run:
     def index_entry(self):
         a = self.anchor()
         return {"v": INDEX_VERSION, "name": self.name, "label": self.label, "size": self.size,
-                "mtime": self.mtime, "has_logic": self.has_logic, "anchor": a,
+                "mtime": self.mtime, "has_logic": self.has_logic, "has_radio": self.has_radio, "anchor": a,
                 "t_first": self.t[0] if self.t else None, "t_last": self.t[-1] if self.t else None,
                 "minutes": self.minutes}
 
@@ -249,6 +273,9 @@ class Acc:
         self.awake_sum = 0.0
         self.int_n = 0
         self.ri_n = 0
+        self.unl_n = 0           # awake bins with phase code 0
+        self.gnss_n = 0
+        self.wifi_n = 0
         self.codes = {}
         self.mins = []           # per-minute minimum (for the floor estimate)
         self.floor_exact = None
@@ -262,6 +289,9 @@ class Acc:
         self.awake_sum += r[6]
         self.int_n += r[7]
         self.ri_n += r[8]
+        self.unl_n += r[10]
+        self.gnss_n += r[11]
+        self.wifi_n += r[12]
         if r[1] >= 300:          # only well-filled minutes for the floor
             self.mins.append(r[3])
         for c, e in r[9].items():
@@ -294,16 +324,21 @@ class Acc:
         out["days_3000"] = 3000 / out["avg_ma"] / 24 if out["avg_ma"] > 0 else None
         return out
 
-    def lanes(self, has_logic):
+    def lanes(self, has_logic, has_radio=False):
         total = self.sum or 1
         rows = []
         for ln in LANES:
             if ln["key"] == "awake":
                 n, s = self.awake_n, self.awake_sum
-            elif ln["key"] in ("motion", "ri"):
+            elif ln.get("radio"):
+                if not has_radio:
+                    continue
+                n, s = (self.gnss_n if ln["key"] == "gnss_on" else self.wifi_n), None
+            elif ln["key"] in ("motion", "modem", "nophase"):
                 if not has_logic:
                     continue
-                n, s = (self.int_n if ln["key"] == "motion" else self.ri_n), None
+                n = {"motion": self.int_n, "modem": self.n - self.ri_n, "nophase": self.unl_n}[ln["key"]]
+                s = None
             else:
                 if not has_logic:
                     continue
@@ -326,17 +361,25 @@ class Acc:
         return rows
 
 
-def lane_fracs_codes(n, codes, awake_n, int_n, ri_n):
+def lane_fracs_codes(n, codes, awake_n, int_n, ri_n, unl_n, logic=True, gnss_n=0, wifi_n=0):
     """Fraction of a bucket's time in each lane."""
     out = []
     for ln in LANES:
         k = ln["key"]
         if k == "awake":
             v = awake_n
+        elif k == "gnss_on":
+            v = gnss_n
+        elif k == "wifi_on":
+            v = wifi_n
+        elif not logic:
+            v = 0
+        elif k == "nophase":
+            v = unl_n
         elif k == "motion":
             v = int_n
-        elif k == "ri":
-            v = ri_n
+        elif k == "modem":
+            v = n - ri_n
         else:
             v = sum(codes.get(c, (0,))[0] for c in ln["codes"])
         out.append(round(v / n, 3) if n else 0)
@@ -582,19 +625,20 @@ class Store:
             bucket_s = per * 60
         live = next((f for f in files if f["name"] == self.live_name), None)
         has_logic = any(f["has_logic"] for f in over)
+        has_radio = any(f.get("has_radio") for f in over)
         return {
             "view": [t0, t1], "range": [first, last], "bucket_s": bucket_s,
             "level": "100 ms rows" if raw else "per-minute index",
             "live_end": live["end"] if live else None,
             "lanes": [{"key": l["key"], "name": l["name"]} for l in LANES],
-            "phases_names": PHASES, "has_logic": has_logic,
+            "phases_names": PHASES, "has_logic": has_logic, "has_radio": has_radio,
             "cols": ["epoch", "dur_s", "mean_mA", "min_mA", "max_mA", "bins", "phase", "file"]
                     + [l["key"] for l in LANES],
             "files": [{"name": f["name"], "start": f["start"], "end": f["end"],
                        "has_logic": f["has_logic"]} for f in over],
             "rows": rows,
             "summary": acc.summary(t0, t1),
-            "lane_totals": acc.lanes(has_logic),
+            "lane_totals": acc.lanes(has_logic, has_radio),
             "phases": acc.phases(),
         }
 
@@ -613,12 +657,13 @@ class Store:
         dur = (rs[-1][0] - rs[0][0] + 1) * 60
         return [round(start, 1), dur, round(s / n, 3) if n else 0, round(min(r[3] for r in rs), 3),
                 round(max(r[4] for r in rs), 1), n, dom, fi] + lane_fracs_codes(
-            n, codes, sum(r[5] for r in rs), sum(r[7] for r in rs), sum(r[8] for r in rs))
+            n, codes, sum(r[5] for r in rs), sum(r[7] for r in rs), sum(r[8] for r in rs),
+            sum(r[10] for r in rs), bool(codes), sum(r[11] for r in rs), sum(r[12] for r in rs))
 
     @staticmethod
     def _raw_rows(run, a, i0, i1, step, fi, rows, acc, entries):
         t, mean, mx = run.t, run.mean, run.mx
-        logic = run.has_logic
+        logic, radio = run.has_logic, run.has_radio
         prev = None
         # Totals over the exact window.
         for i in range(i0, i1):
@@ -644,6 +689,11 @@ class Store:
                     prev = c
                 acc.int_n += run.int_low[i]
                 acc.ri_n += run.ri_low[i]
+                if c == 0 and m > AWAKE_MA:
+                    acc.unl_n += 1
+            if radio:
+                acc.gnss_n += run.gnss_on[i]
+                acc.wifi_n += run.wifi_on[i]
         # Points, aligned to whole steps of the file so they don't jitter as the window moves.
         start = i0 - (i0 % step)
         for b0 in range(start, i1, step):
@@ -658,11 +708,14 @@ class Store:
                 codes = {c: (ps.count(c),) for c in set(ps)}
                 dom = max(codes, key=lambda c: codes[c][0])
                 il, rl = sum(run.int_low[lo:hi]), sum(run.ri_low[lo:hi])
+                unl = sum(1 for j in range(lo, hi) if ps[j - lo] == 0 and mean[j] > AWAKE_MA)
             else:
-                codes, dom, il, rl = {}, 0, 0, 0
+                codes, dom, il, rl, unl = {}, 0, 0, 0, 0
             rows.append([round(a + t[lo] - BIN_S, 2), round(n * BIN_S, 1), round(sum(sl) / n, 3),
                          round(min(sl), 3), round(max(mx[lo:hi]), 1), n, dom, fi]
-                        + lane_fracs_codes(n, codes, awake, il, rl))
+                        + lane_fracs_codes(n, codes, awake, il, rl, unl, logic,
+                                           sum(run.gnss_on[lo:hi]) if radio else 0,
+                                           sum(run.wifi_on[lo:hi]) if radio else 0))
 
     def wakes(self, t0, t1):
         with self.scan_lock:
