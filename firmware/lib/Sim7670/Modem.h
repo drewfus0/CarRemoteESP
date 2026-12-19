@@ -15,6 +15,8 @@ struct NetInfo {
   int rsrp = 0;     // dBm, 0 = unknown
   String plmn;      // e.g. "505-03"
   String band;      // e.g. "EUTRAN-BAND5"
+  String tac;       // tracking area code, e.g. "0x767F" (LTE only)
+  String cellId;    // serving cell ID, e.g. "8439604" (LTE only)
 };
 
 // SIM7670G control: UART link, LTE attach, signal info, GNSS.

@@ -91,6 +91,10 @@ NetInfo Modem::netInfo() {
     if (n > 2) info.plmn = p[2];
     if (n > 6) info.band = p[6];
     if (n > 11) info.rsrp = p[11].toInt();  // dBm
+    if (n > 4 && p[0] == "LTE" && p[1] == "Online") {  // cell tower, for a rough position (P4)
+      info.tac = p[3];
+      info.cellId = p[4];
+    }
   }
   at_.verbose = prev;
   return info;

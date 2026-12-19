@@ -198,7 +198,8 @@ function tripRows(trip) {
     }
     if (fresh) prev = p;
     const note = p.leadIn ? "parked (trip start)" : p.stale ? "GPS lost: last fix repeated"
-      : p.est ? "saved parked spot" : p.lat == null ? "no position" : "";
+      : p.est ? "saved parked spot" : p.raw?.fix === "failed" ? "GPS tried, no fix"
+      : p.raw?.fix === "skipped" ? "no GPS this check-in" : p.lat == null ? "no position" : "";
     return {
       t: p.t, mode: p.leadIn ? "parked" : p.mode, lat: p.lat, lon: p.lon, step, total: fresh ? total : null,
       kmh: p.kmh ?? (calcKmh != null ? Math.round(calcKmh) : null), kmhCalc: p.kmh == null && calcKmh != null,

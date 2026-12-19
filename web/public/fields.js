@@ -45,7 +45,7 @@ export const FIELDS = [
 export const FIELD = Object.fromEntries(FIELDS.map((f) => [f.key, f]));
 
 // Keys in a history row that aren't graphable values.
-export const ROW_META = new Set(["mode", "lat", "lon", "est", "stale", "net"]);
+export const ROW_META = new Set(["mode", "lat", "lon", "est", "stale", "net", "fix", "cell"]);
 
 // Value in the field's unit (for graphs), or null.
 export function inUnit(f, v) {

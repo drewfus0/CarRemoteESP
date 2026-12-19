@@ -2,7 +2,7 @@
 
 A telematics and remote lock/unlock unit for a 2011 Honda CR-Z, built on a **Waveshare ESP32-S3-SIM7670G-4G** board (ESP32-S3R8 + SIM7670G Cat-1 modem + GNSS) with a Lemon Mobile IoT SIM. It reports position, cabin temperature and battery to **Firebase Realtime Database**, and a static web page (Firebase Hosting, `carremote-crz.web.app`) shows it on a map and sends commands. Lock/unlock will work by pressing the buttons of a spare Honda remote (transponder removed) through PhotoMOS relays, and only with commands signed in the browser.
 
-**Current firmware:** `phase2.5-0.25` (state kept through a brownout reset), published for OTA 2026-12-14, not installed; the board runs `phase2.5-0.24` (installed 12-14 by cellular OTA: no false lowbatt from Wi-Fi sag, weak home Wi-Fi counts as leaving, log upload after a late first fix). See PHASE2.md and `firmware/src/app/config.h`. **Current phase:** finishing Phase 2 (power) and 2.5 (improvements); Phase 3 (fob) is next.
+**Current firmware:** `phase2.5-0.26` (position model: `status/lastFix`, measured-only history positions, hourly parked GPS, cell tower), published for OTA 2026-12-19 (includes 0.25, state kept through a brownout reset), not installed; the board runs `phase2.5-0.24`. See PHASE2.md and `firmware/src/app/config.h`. **Current phase:** finishing Phase 2 (power) and 2.5 (improvements); Phase 3 (fob) is next.
 
 ## Repository layout
 
@@ -83,7 +83,7 @@ The direction is set by [docs/NOTES.md](docs/NOTES.md) (2026-12-07 notes and the
 **0. Now: battery and power**
 - [ ] Finish the 2000 mAh cell run to shutdown (~2026-12-16/18; 727 mAh used by 12-13, ~2100 mAh by the gauge) for a measured usable capacity; write it up in PHASE2.md.
 - [x] **FW** False motion wakes, back-off after failed check-ins, no `moved_wifi` from "no network" alone: built in 0.20 (above).
-- [ ] **FW 0.25** Install (published 2026-12-14); after the next brownout check the log for `[boot] brownout: state kept` and that tracking carried on.
+- [ ] **FW 0.25** Install (published 2026-12-14; now via 0.26, which includes it); after the next brownout check the log for `[boot] brownout: state kept` and that tracking carried on.
 - [ ] **HW** Brownouts at modem power-on with the PPK2 in series (3 on the 12-14 trip home, cell ~3.70 V): fit a 470-1000 µF low-ESR capacitor across BAT; check whether they happen without the PPK2.
 - [ ] **FW 0.24** Installed 2026-12-14; on the next drive check: no `lowbatt` from a Wi-Fi wake, `[motion] home Wi-Fi weak` and tracking within ~1 min of leaving, log uploaded with "trip with late GPS fix" if the first fix takes 5 min or more.
 - [ ] Slow first GPS fix even with A-GPS (7.4 min on 12-14): bench cold starts with and without A-GPS; maybe a GPS refresh every few hours when parked away from home (PHASE2.md, 12-14 trip).
@@ -93,10 +93,11 @@ The direction is set by [docs/NOTES.md](docs/NOTES.md) (2026-12-07 notes and the
 - [ ] 7-day battery run without the PPK2.
 
 **P. Position (NOTES §1)**
-- [ ] P1 **FW** `status/lastFix` `{lat, lon, ts, sats, hdop, source}`, overwritten only by a real fix. `source`: `gnss`, `home-wifi`, `cell`.
-- [ ] P2 **FW** History rows carry coordinates only when a fix was taken in that row; otherwise `fix: "failed"` or `"skipped"`. Stop writing `stale` repeats.
-- [ ] P3 **FW** Hourly GPS attempt while parked; after 3 failures with no motion, back off to every 4 h.
-- [ ] P4 **FW** Log the cell tower (`AT+CPSI?`) on cellular check-ins, for a rough position (~1–5 km) via OpenCelliD.
+- [x] P1 **FW** `status/lastFix` `{lat, lon, ts, sats, hdop, source}`, overwritten only by a real fix. `source`: `gnss`, `home-wifi`, `cell`.
+- [x] P2 **FW** History rows carry coordinates only when a fix was taken in that row; otherwise `fix: "failed"` or `"skipped"`. Stop writing `stale` repeats.
+- [x] P3 **FW** Hourly GPS attempt while parked, even at home; no back-off after failures (decided 2026-12-19).
+- [x] P4 **FW** Log the cell tower (`AT+CPSI?`) on cellular check-ins, for a rough position (~1–5 km) via OpenCelliD.
+- *P1-P4 in `phase2.5-0.26` (published 2026-12-19), not installed or tested: see PHASE2.md. Bench test and measure the hourly GPS cost (PPK2) before relying on it.*
 - [ ] P5 **HW** Fit an active external GPS antenna; measure cold-start time to fix with it against the 45 s parked timeout. Investigate AGNSS on the SIM7670G.
 - [ ] P6 **FW** 1 Hz GPS sampling while moving, buffered on the device.
 - [ ] P7 **FW** Send the buffer every 5–15 s as one packed write (`[t, lat×1e5, lon×1e5, kmh]`) to `/track/<trip>/<chunk>`; optional thinning (heading change > ~15° or every 50 m).
@@ -119,8 +120,8 @@ The direction is set by [docs/NOTES.md](docs/NOTES.md) (2026-12-07 notes and the
 - [ ] C5 **HW/FW** Optional: sense-only lead to permanent 12 V (OBD pin 16 or a fuse tap) through the 1 MΩ divider; resting voltage and a "car battery weak" alert.
 
 **D. Website (NOTES "website revision")**
-- [x] W1 **WEB** New layout (where / is it OK / what happened / do / settings); Debug panel to `debug.html`; battery days-left and 7-day chart; history pruning (setting, off by default); installable page; several owner accounts. *Built 2026-12-13, not deployed yet.*
-- [x] W1b **WEB** `graph.html` with a shared `fields.js` (labels, units, formats) used by the graph, trip CSV and `data.html`; ranges in the URL; bands for moving/charging/low battery/no data; alert markers; CSV of what's shown. *Built 2026-12-13.*
+- [x] W1 **WEB** New layout (where / is it OK / what happened / do / settings); Debug panel to `debug.html`; battery days-left and 7-day chart; history pruning (setting, off by default); installable page; several owner accounts. *Built 2026-12-13, deployed 2026-12-19.*
+- [x] W1b **WEB** `graph.html` with a shared `fields.js` (labels, units, formats) used by the graph, trip CSV and `data.html`; ranges in the URL; bands for moving/charging/low battery/no data; alert markers; CSV of what's shown. *Built 2026-12-13, deployed 2026-12-19.*
 - [x] W1b **FW** `phase2.5-0.21`: `boardC`, `rh`, `wifiRssi`, `csq`, `crate`, `dataKB` on each report's history row. *Published for OTA 2026-12-14 (replaces 0.20), not installed yet.* Rows from failed check-ins (sent later) don't carry them: the RTC buffer has no room (120 points; adding them overflowed RTC memory by 1.2 KB).
 - [ ] W2 **WEB** Marker from `status/lastFix` with age and quality; source icons (GPS + accuracy circle, home, cell-area circle); hourly GPS strip (needs P1–P3).
 - [ ] W3 **WEB** Trip list from `/trips`, 1 Hz track on demand with speed shading, live follow while moving, day picker (needs P6–P8).

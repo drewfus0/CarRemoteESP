@@ -95,9 +95,20 @@ struct HistPoint {
   uint16_t awakeS;    // seconds awake this run when the point was taken
   uint16_t battRestMv;  // battery voltage used for mode decisions (see decisionMv), 0 = none
 };
-// HP_STALE: the position is the last fix, but that fix is older than HIST_STALE_S.
+// HP_POS: a new fix was taken for this point (0.26: never a repeated or estimated position).
+// HP_GPSFAIL: no new fix, but GPS was on this run (else the row says the fix was skipped).
 // HP_FAILED: taken on a check-in that couldn't reach the server (0.20), sent later.
-enum : uint8_t { HP_POS = 1, HP_EST = 2, HP_CABIN = 4, HP_STALE = 8, HP_FAILED = 16 };
+enum : uint8_t { HP_POS = 1, HP_GPSFAIL = 2, HP_CABIN = 4, HP_FAILED = 16 };
+
+// The last real position (0.26, P1), kept in flash too so a power-on still knows it.
+struct LastFix {
+  int32_t latE6, lonE6;
+  uint32_t ts;     // epoch; 0 = none
+  uint16_t hdop10; // GPS only
+  uint8_t sats;    // GPS only
+  uint8_t source;  // LF_*
+};
+enum : uint8_t { LF_NONE, LF_GNSS, LF_HOME };
 
 struct RtcState {
   uint32_t magic;
@@ -142,13 +153,18 @@ struct RtcState {
   // 0.25: kept through a brownout reset, which keeps RTC memory but loses the clock.
   uint32_t clockEpoch;   // the clock at this run's start and at modem power-on
   uint8_t movedPending;  // a moved alert queued but not sent yet (MOVED_* below)
+  // 0.26: position model (P1-P3)
+  LastFix lastFix, lastFixSaved;
+  uint32_t histFixEpoch;  // the fix last put on a history row (each fix goes on one row only)
+  uint32_t nextGpsEpoch;  // parked: next GPS attempt due (0 = now)
+  uint8_t gpsFails;       // parked GPS attempts failed in a row (log and diag only)
 };
 static_assert(HIST_BUF <= 255, "histHead/histCount are uint8_t");
 // NOINIT: kept through software restarts too (live mode, reboot, OTA), not only deep sleep.
 // RTC_DATA_ATTR would be reloaded from the image on every restart. Power-on: garbage, caught by
 // the magic check. After a crash it is reset anyway (setup), in case it caused the crash.
 RTC_NOINIT_ATTR static RtcState rtc;
-static constexpr uint32_t RTC_MAGIC = 0xCA7C0DEF;  // bump when RtcState changes
+static constexpr uint32_t RTC_MAGIC = 0xCA7C0DF0;  // bump when RtcState changes (0.26)
 static constexpr uint32_t TRIP_VERSION = 1;
 
 static Mode mode = Mode::Parked;
@@ -185,6 +201,7 @@ static const char* logReason = "request";
 static bool wifiScanPending = false;
 static bool onWifi = false;           // fb is using Wi-Fi for this check-in
 static bool fakeWoke = false;         // this run started from a live (fake sleep) restart
+static bool onHomeWifiNow = false;    // parked check-in connected to home Wi-Fi (0.26)
 
 // Alerts waiting to be sent with the next report.
 struct Alert {
@@ -334,7 +351,23 @@ static void saveCounters(bool force = false) {
   rtc.countersSavedEpoch = now;
 }
 
+// lastFix to flash (0.26) when the position or source changed, or every LASTFIX_SAVE_S when only
+// its time moved on (home Wi-Fi check-ins renew it every few minutes).
+static void saveLastFix() {
+  const LastFix& f = rtc.lastFix;
+  const LastFix& s = rtc.lastFixSaved;
+  if (!f.ts || !memcmp(&f, &s, sizeof(f))) return;
+  bool moved = f.latE6 != s.latE6 || f.lonE6 != s.lonE6 || f.source != s.source;
+  if (!moved && f.ts - s.ts < LASTFIX_SAVE_S) return;
+  prefs.putBytes("lastfix", &f, sizeof(f));
+  rtc.lastFixSaved = f;
+}
+
 static void restoreFromFlash() {
+  if (prefs.getBytesLength("lastfix") == sizeof(LastFix)) {
+    prefs.getBytes("lastfix", &rtc.lastFix, sizeof(LastFix));
+    rtc.lastFixSaved = rtc.lastFix;
+  }
   if (prefs.getUInt("tripver", 0) == TRIP_VERSION && prefs.getBytesLength("trip") == sizeof(Trip)) {
     prefs.getBytes("trip", &rtc.trip, sizeof(Trip));
     rtc.tripSaved = rtc.trip;
@@ -920,6 +953,9 @@ static void checkGpsMove(const GnssFix& f) {
     return;
   }
   rtc.moveM = distanceM(t.anchorLat, t.anchorLon, f.lat, f.lon);
+  // On home Wi-Fi the car is home whatever GPS says: the hourly fix (0.26, P3) in a garage can
+  // wander 50-100 m and mustn't raise moved_gps.
+  if (onHomeWifiNow) return;
   bool fast = f.speedKmh > GPS_MOVE_KMH && f.hdop <= 2.0f;
   if (rtc.moveM < GPS_MOVE_M && !fast) return;
 
@@ -930,6 +966,24 @@ static void checkGpsMove(const GnssFix& f) {
   if (!now) return;
   if (mode != Mode::Moving) movedAlert("moved_gps");
   t.movedUntilEpoch = now + MOVED_TRACK_S;
+}
+
+// The GPS fix in rtc becomes status/lastFix once it has a time (P1). A real fix also counts as
+// this hour's parked GPS attempt (P3).
+static void setLastFixFromGps() {
+  if (rtc.lastFixEpoch < 2) return;  // not dated yet: done again once the clock is set
+  rtc.lastFix = {(int32_t)lround(rtc.lat * 1e6), (int32_t)lround(rtc.lon * 1e6), rtc.lastFixEpoch,
+                 (uint16_t)constrain(lroundf(rtc.hdop * 10), 0, 65535), (uint8_t)constrain(rtc.sats, 0, 255), LF_GNSS};
+  rtc.nextGpsEpoch = rtc.lastFixEpoch + PARKED_GPS_S;
+  rtc.gpsFails = 0;
+}
+
+// Date a fix that was taken before the clock was set.
+static void dateFix(uint32_t now) {
+  if (!fixMs || !now) return;
+  rtc.lastFixEpoch = now - (millis() - fixMs) / 1000;
+  fixMs = 0;
+  setLastFixFromGps();
 }
 
 static void storeFix(const GnssFix& f) {
@@ -947,7 +1001,8 @@ static void storeFix(const GnssFix& f) {
   rtc.speedKmh = f.speedKmh;
   uint32_t now = nowEpoch();
   rtc.lastFixEpoch = now ? now : 1;
-  fixMs = now ? 0 : millis();
+  fixMs = now ? 0 : (millis() ? millis() : 1);
+  setLastFixFromGps();
 }
 
 static void readGnss() {
@@ -1071,6 +1126,8 @@ static bool writeDiag() {
   t["ignOff"] = rtc.trip.ignOffEpoch;
   t["cabinHot"] = rtc.trip.cabinHot;
   t["saved"] = rtc.trip.savedEpoch;
+  t["nextGps"] = rtc.nextGpsEpoch;  // 0.26 (P3)
+  t["gpsFails"] = rtc.gpsFails;
   JsonObject c = d["counters"].to<JsonObject>();
   c["dataKB"] = dataBytesEstimate() / 1024;
   c["wifiKB"] = wifiBytes() / 1024;
@@ -1350,6 +1407,7 @@ struct HistExtras {
   uint32_t gpsWaitS;  // GPS on this long without any fix (0 = had one, or GPS not used)
   uint16_t gnssRestarts, modemReboots;
   uint8_t agps;       // 0 not tried, 1 ok, 2 failed
+  String cell;        // "<plmn>/<tac>/<cell id>" on cellular check-ins (0.26, P4), else empty
 };
 
 static void addHistory(JsonDocument& doc, const HistPoint& p, const HistExtras* x = nullptr) {
@@ -1357,9 +1415,9 @@ static void addHistory(JsonDocument& doc, const HistPoint& p, const HistExtras* 
   if (p.flags & HP_POS) {
     h["lat"] = serialized(e6(p.latE6));
     h["lon"] = serialized(e6(p.lonE6));
-    if (p.flags & HP_EST) h["est"] = true;
-    if (p.flags & HP_STALE) h["stale"] = true;
-    else if (p.speedKmh) h["kmh"] = p.speedKmh;
+    if (p.speedKmh) h["kmh"] = p.speedKmh;
+  } else {
+    h["fix"] = (p.flags & HP_GPSFAIL) ? "failed" : "skipped";  // P2
   }
   if (p.battPct != 255) h["battPct"] = p.battPct;
   h["awakeS"] = p.awakeS;
@@ -1380,25 +1438,25 @@ static void addHistory(JsonDocument& doc, const HistPoint& p, const HistExtras* 
   if (x->gnssRestarts) h["gnssR"] = x->gnssRestarts;
   if (x->modemReboots) h["modemR"] = x->modemReboots;
   if (x->agps) h["agps"] = x->agps == 1 ? "ok" : "failed";
+  if (x->cell.length()) h["cell"] = x->cell;
 }
 
-// This run's history point: battery and temperature always; position only once we've had a fix
-// since boot, or the saved parked spot (marked est) so the page can start the next trip there.
+// This run's history point: battery and temperature always. 0.26 (P2): a position only when a new
+// fix was taken since the previous point, so every position in history was measured for its row.
+// Until 0.25 rows repeated the last fix (marked stale) or the saved parked spot (est); the last
+// real position is now status/lastFix instead.
 static HistPoint makePoint(uint32_t now, bool hasBatt, int mv, float pct, bool hasCabin, float cabinC) {
   HistPoint p{};
   p.t = now;
-  if (rtc.lastFixEpoch) {
+  dateFix(now);
+  if (rtc.lastFixEpoch > 1 && rtc.lastFixEpoch > rtc.histFixEpoch) {
     p.latE6 = lround(rtc.lat * 1e6);
     p.lonE6 = lround(rtc.lon * 1e6);
     p.flags |= HP_POS;
-    // Trip test 2026-11-18: GPS stopped on the drive home and every report repeated the last
-    // fix, which looked like the car standing still. Mark positions that aren't fresh.
-    if (rtc.lastFixEpoch < 2 || now - rtc.lastFixEpoch > HIST_STALE_S) p.flags |= HP_STALE;
-    else p.speedKmh = (uint8_t)constrain(lroundf(rtc.speedKmh), 0, 254);
-  } else if (rtc.trip.anchorSet) {
-    p.latE6 = lround(rtc.trip.anchorLat * 1e6);
-    p.lonE6 = lround(rtc.trip.anchorLon * 1e6);
-    p.flags |= HP_POS | HP_EST;
+    p.speedKmh = (uint8_t)constrain(lroundf(rtc.speedKmh), 0, 254);
+    rtc.histFixEpoch = rtc.lastFixEpoch;
+  } else if (gnssFirstOnMs) {
+    p.flags |= HP_GPSFAIL;  // GPS was on this run but gave nothing new
   }
   p.mode = (uint8_t)mode;
   if (hasCabin) {
@@ -1434,10 +1492,7 @@ static bool report(bool pollCmd) {
   NetInfo net;
   if (!onWifi && modemReady && !rtc.modemRadioOff) net = modem.netInfo();
   uint32_t now = nowEpoch();
-  if (fixMs && now) {  // date a fix that was taken before the clock was set
-    rtc.lastFixEpoch = now - (millis() - fixMs) / 1000;
-    fixMs = 0;
-  }
+  dateFix(now);
   if (isAwakeMode(mode)) updateHeat(true);
   if (now && !rtc.counters.sinceEpoch) rtc.counters.sinceEpoch = now;
 
@@ -1469,6 +1524,19 @@ static bool report(bool pollCmd) {
     s["lat"] = serialized(String(rtc.trip.anchorLat, 6));
     s["lon"] = serialized(String(rtc.trip.anchorLon, 6));
     s["posSrc"] = "parked";
+  }
+  // P1: the last real position, whatever happened since (no fix this run, power-on).
+  const LastFix& lf = rtc.lastFix;
+  if (lf.ts) {
+    JsonObject l = s["lastFix"].to<JsonObject>();
+    l["lat"] = serialized(e6(lf.latE6));
+    l["lon"] = serialized(e6(lf.lonE6));
+    l["ts"] = lf.ts;  // epoch seconds (status ts is server milliseconds)
+    l["source"] = lf.source == LF_HOME ? "home-wifi" : "gnss";
+    if (lf.source == LF_GNSS) {
+      l["sats"] = lf.sats;
+      l["hdop"] = serialized(String(lf.hdop10 / 10.0f, 1));
+    }
   }
   if (hasBatt) {
     s["battMv"] = mv;
@@ -1508,6 +1576,11 @@ static bool report(bool pollCmd) {
     s["rsrp"] = net.rsrp;
     s["plmn"] = net.plmn;
     s["band"] = net.band;
+    // P4: serving cell, for a rough position (~1-5 km) from a cell database on the page.
+    if (net.cellId.length()) {
+      s["tac"] = net.tac;
+      s["cellId"] = net.cellId;
+    }
   }
   s["stream"] = stream.healthy();
   s["dataKB"] = dataBytesEstimate() / 1024;
@@ -1538,7 +1611,8 @@ static bool report(bool pollCmd) {
   if (now) {
     HistExtras x{dataBytesEstimate() / 1024, pw.hasCrate, pw.crate, boardC(isAwakeMode(mode)),
                  hasCabin ? rh : NAN, onWifi ? wifilink::rssi() : 0, onWifi ? 99 : net.csq,
-                 ttffS, gpsWaitS(), gnssRestarts, modemReboots, agpsState};
+                 ttffS, gpsWaitS(), gnssRestarts, modemReboots, agpsState,
+                 net.cellId.length() ? net.plmn + "/" + net.tac + "/" + net.cellId : String()};
     addHistory(doc, cur, &x);
   }
   s["histQueued"] = rtc.histCount - backlog;
@@ -1601,6 +1675,7 @@ static bool report(bool pollCmd) {
 static void endRun() {
   saveTrip();
   saveCounters();
+  saveLastFix();
   rtc.counters.bytes += tls.bytesSent + tls.bytesRecv + streamTls.bytesSent + streamTls.bytesRecv;
   rtc.counters.opens += tls.opens + streamTls.opens;
   rtc.counters.wifiBytes += wifiHttps.bytesSent + wifiHttps.bytesRecv;
@@ -1796,6 +1871,7 @@ static void verifyNewFirmware() {
 // has no gap, then sleep with back-off. Before 0.20 every failure retried after 120 s; with Wi-Fi
 // skipped and LTE failing (2026-12-11) that was a 64 s modem run, ~1 mAh, every 2 minutes.
 [[noreturn]] static void failedCheckIn(bool keep) {
+  statusled::phase(Led::NoLink);  // PPK2 logic port: no result code otherwise (goes straight to sleep)
   if (rtc.failStreak < 255) rtc.failStreak++;
   uint32_t now = nowEpoch();
   if (keep && now) {
@@ -1843,6 +1919,7 @@ static void parkedCheckIn() {
   // nothing at all, said nothing about where the car is; on 2026-12-11 such check-ins counted as
   // misses and raised three false moved_wifi alerts (router or radio trouble, car at home).
   bool home = onWifi && wifilink::onHome();
+  onHomeWifiNow = home;
   bool homeMissing = false;
   if (wifilink::configured()) {
     if (home) {
@@ -1868,10 +1945,22 @@ static void parkedCheckIn() {
   bool learnSpot = home && !t.anchorSet && rtc.lastFixEpoch == 0 && !rtc.anchorFixTried &&
                    !rtc.battLow && mode != Mode::Shutdown;
   if (learnSpot) rtc.anchorFixTried = true;
+  uint32_t nowP = nowEpoch();
+  // P1: on home Wi-Fi the car is at its parked spot, so that is a real position. A GPS fix below
+  // (hourly) replaces it.
+  if (home && t.anchorSet && nowP)
+    rtc.lastFix = {(int32_t)lround(t.anchorLat * 1e6), (int32_t)lround(t.anchorLon * 1e6), nowP, 0, 0, LF_HOME};
   bool hot = (Heat)rtc.heat != Heat::Ok;
+  // P3: a GPS attempt every hour while parked, even at home.
+  bool gpsDue = nowP && nowP >= rtc.nextGpsEpoch && !hot && !rtc.battLow && mode != Mode::Shutdown;
   bool needFix = (!sensors.hasMotion() && !hot && !home && !rtc.battLow && mode != Mode::Shutdown) ||
-                 homeMissing || (rtc.lastFixEpoch == 0 && !home) || learnSpot;  // else at home the saved anchor will do
+                 homeMissing || (rtc.lastFixEpoch == 0 && !home) || learnSpot || gpsDue;
   bool gotFix = needFix && waitForFix(GNSS_FIX_TIMEOUT_S);
+  if (needFix && !gotFix && nowP) {  // a fix pushes the next attempt on by itself (setLastFixFromGps)
+    if (rtc.gpsFails < 255) rtc.gpsFails++;
+    rtc.nextGpsEpoch = nowP + PARKED_GPS_S;
+    LOG("[gnss] parked fix failed (%u in a row): next try in %lu min\n", rtc.gpsFails, (unsigned long)(PARKED_GPS_S / 60));
+  }
   if (homeMissing) {
     if (gotFix) {
       wifilink::setHomeMisses(0);
@@ -1911,6 +2000,7 @@ static void parkedCheckIn() {
   Mode next = decideMode();  // a command may have changed the mode
   if (isAwakeMode(next)) {
     mode = next;
+    onHomeWifiNow = false;  // moving now: GPS movement detection applies again
     setGnss(true);
     lastReportMs = millis();
     return;
@@ -1930,6 +2020,7 @@ static void parkedCheckIn() {
 // it; a knock on the desk or a door closing doesn't. 0.20: the events must also spread over
 // MOTION_CONFIRM_SPAN_S, and the log gives the peak change in acceleration for tuning.
 static bool confirmMotion() {
+  statusled::phase(Led::MotionCheck);  // PPK2 logic port only; the LED stays dark
   sensors.armMotion(MOTION_THRESHOLD_MG, MOTION_DURATION_SAMPLES);  // clears the latch, re-references the high-pass filter
   uint8_t events = 0;
   uint32_t t0 = millis(), firstMs = 0;
@@ -2192,6 +2283,11 @@ void loop() {
     gnssKeepOn();
     gnssWatchdog();
     tryAgps();
+    // PPK2 logic port: once the result has played, mark the time between reports as tracking.
+    // The LED keeps the result's colour.
+    Led l = statusled::get();
+    if (statusled::played() && (l == Led::Ok || l == Led::OkCell || l == Led::Queued || l == Led::Fail))
+      statusled::phase(Led::Tracking);
   }
 
   if (lastReportMs == 0 || millis() - lastReportMs >= intervalFor(mode) * 1000UL) {

@@ -129,6 +129,16 @@ const STATUS_GROUPS = [
     ["speedKmh", "Speed", f.kmh, "Speed from GPS."],
     ["moveM", "Distance from parked spot", f.m, "How far the GPS says the car is from where it parked. A large value triggers a 'moved' alert."],
     ["gnssRestarts", "GPS restarts", f.text, "Times the GPS was restarted because it stopped giving fixes."],
+    ["lastFix", "Last real position", null, "The last measured position (firmware 0.26+). Only a GPS fix, or being on home Wi-Fi at the parked spot, changes it.", { sub: [
+      ["lat", "Position", f.lat, "Latitude, longitude. Click to open the map."],
+      ["lon", "Longitude", f.text, "East–west coordinate (shown with the position above)."],
+      ["ts", "Measured", f.epoch, "When this position was measured."],
+      ["source", "Source", (v) => (v === "home-wifi" ? "On home Wi-Fi (parked spot)" : v === "gnss" ? "GPS fix" : String(v)), "How the position is known."],
+      ["sats", "Satellites", f.text, "Satellites used for the fix (GPS only)."],
+      ["hdop", "Accuracy (HDOP)", f.hdop, "Lower is more accurate (GPS only)."],
+    ] }],
+    ["tac", "Cell area code (TAC)", f.text, "LTE tracking area of the serving cell, on cellular check-ins (0.26+). With the cell ID it gives a rough position (~1–5 km)."],
+    ["cellId", "Cell ID", f.text, "Serving cell tower ID, on cellular check-ins (0.26+)."],
   ]],
   ["Battery and power", [
     ["battMv", "Device battery", f.mv, "The tracker's own 18650 cell. Full ≈ 4.2 V, low < 3.55 V, shuts down < 3.35 V."],
@@ -450,7 +460,7 @@ const HIST_COLS = [
   // Numeric values: labels and formats from fields.js (shared with the graph page).
   ...FIELDS.filter((x) => !x.derived).map((x) => [x.key, x.short, (v) => fmtField(x.key, v)]),
 ];
-const HIST_KNOWN = new Set(["mode", "lat", "lon", "est", "stale", ...FIELDS.map((x) => x.key)]);
+const HIST_KNOWN = new Set(["mode", "lat", "lon", "est", "stale", "fix", ...FIELDS.map((x) => x.key)]);
 let histDay = startOfDay(new Date());
 let histRef = null;
 const histRange = { first: null, last: null };
@@ -526,7 +536,8 @@ function renderHistDay(pts) {
     ...extraKeys.map((k) => el("th", {}, k, el("small", {}, "not described"))));
   const body = el("tbody");
   for (const [t, v] of [...pts].reverse()) {
-    const note = v.stale ? "GPS lost: last fix repeated" : v.est ? "saved parked spot" : v.lat == null ? "no position" : "";
+    const note = v.stale ? "GPS lost: last fix repeated" : v.est ? "saved parked spot"
+      : v.fix === "failed" ? "GPS tried, no fix" : v.fix === "skipped" ? "no GPS this check-in" : v.lat == null ? "no position" : "";
     body.append(el("tr", {}, el("td", {}, new Date(t * 1000).toLocaleDateString([], { dateStyle: "medium" })), el("td", {}, clock(t * 1000)),
       ...HIST_COLS.map(([k, , fmt]) => el("td", {}, v[k] == null ? "" : fmt(v[k], v))),
       el("td", { class: v.stale ? "warn" : "muted" }, note),

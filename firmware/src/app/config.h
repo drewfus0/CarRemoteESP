@@ -9,7 +9,7 @@
 #define SECRETS_CONFIGURED 0
 #endif
 
-#define FW_VERSION "phase2.5-0.25"
+#define FW_VERSION "phase2.5-0.26"
 
 // States
 //   MOVING    ignition on (page "driving" counts as on), or moved without it (until 10 min after
@@ -78,7 +78,13 @@ constexpr uint32_t AGPS_TIMEOUT_S = 30;
 // A trip that had GPS on this long without one fix, or a modem restart we didn't ask for,
 // uploads the device log when it ends (0.22), and so does a first fix that came this late (0.24).
 constexpr uint32_t NOFIX_LOG_MIN_S = 300;
-constexpr uint32_t HIST_STALE_S = 180;           // history: a last fix older than this is "stale"
+// Position model (0.26, README P1-P3). status/lastFix holds the last real position: a GPS fix,
+// or the saved parked spot while on home Wi-Fi. History rows carry coordinates only when a new
+// fix was taken for that row; otherwise fix: "failed" (GPS tried) or "skipped".
+// Parked: a GPS attempt every hour, even at home, whether or not the last one got a fix (catches
+// a tow or a move the motion sensor missed; ~0.5-0.8 mAh a try, est.).
+constexpr uint32_t PARKED_GPS_S = 3600;
+constexpr uint32_t LASTFIX_SAVE_S = 6 * 3600;   // an unchanged lastFix is re-saved to flash at most this often
 constexpr uint32_t GNSS_FIX_TIMEOUT_S = 45;     // parked check-in: give up on a fix after this
 constexpr uint32_t PARKED_AWAKE_LIMIT_S = 150;  // parked check-in: never stay awake longer
 // A failed parked check-in retries after this, doubling each failure in a row (120, 240, 480 s...),
