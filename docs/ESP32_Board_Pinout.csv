@@ -1,0 +1,62 @@
+GPIO-Func,pin,SilkScreen,side,side count down,Touch,ADC,Other,Connected
+3v3,1,3V3,Right,1,,,,
+3v3,3,3V3,Right,2,,,,
+GND,5,GND,Right,3,,,,
+4,7,IO4,Right,4,TOUCH 4,adc1_ch3,,free (TF card CMD; no card used)
+5,9,IO5,Right,5,TOUCH 5,adc1_ch4,,free (TF card CLK; no card used)
+6,11,IO6,Right,6,TOUCH 6,adc1_ch5,,free (TF card DATA; no card used)
+46,13,IO46,Right,7,,,,free (TF card detect; strapping pin)
+15,15,IO15,Right,8,,adc2_ch4,,"I2C SDA: MAX17048 gauge, SHT40, LIS2DH12"
+16,17,IO16,Right,9,,adc2_ch5,,"I2C SCL: MAX17048 gauge, SHT40, LIS2DH12"
+7,19,IO7,Right,10,TOUCH 7,adc1_ch6,,"LIS2DH12 motion INT1 (deep-sleep wake, active low); PPK2 D4"
+8,21,IO8,Right,11,TOUCH 8,adc1_ch7,,ignition / car-on sense (deep-sleep wake; LOW = on in fw); planned C3 5 V divider
+9,23,IO9,Right,12,TOUCH 9,adc1_ch8,,"planned C2: socket volts (ADC, 1M/150k divider)"
+10,25,IO10,Right,13,TOUCH 10,adc1_ch9,,planned C5 (optional): car battery volts from OBD pin 16 (ADC)
+11,27,IO11,Right,14,TOUCH 11,adc2_ch0,,planned: FOB_PWR (key fob power)
+12,29,IO12,Right,15,TOUCH 12,adc2_ch1,,planned: FOB_LOCK
+13,31,IO13,Right,16,TOUCH 13,adc2_ch2,,planned: FOB_UNLOCK
+14,33,IO14,Right,17,TOUCH 14,adc2_ch3,,PPK2 D0: phase code bit 0
+5v,35,5V,Right,18,,,,
+GND,37,GND,Right,19,,,,
+GND,2,GND,Left,1,,,,
+TXD,4,TXD,Left,2,,,,
+RXD,6,RXD,Left,3,,,,
+41,8,IO41,Left,4,,,MTDI,PPK2 D2: phase code bit 2
+40,10,IO40,Left,5,,,MTDO,"modem RI (ring indicator, pulses low); PPK2 D5"
+39,12,IO39,Left,6,,,MTCK,PPK2 D1: phase code bit 1
+45,14,IO45,Left,7,,,,modem DTR (LOW = keep modem awake; strapping pin)
+2,16,IO2,Left,8,,,,PPK2 D7: Wi-Fi-on marker (fw after 0.26); V1 board gauge SCL
+42,18,IO42,Left,9,,,MTMS,PPK2 D3: phase code bit 3
+1,20,IO1,Left,10,TOUCH 1,adc1_ch0,,PPK2 D6: GNSS-on marker (fw after 0.26)
+21,22,IO21,Left,11,,,,"modem power enable (P-FET; HIGH = on, held low in sleep)"
+3,24,IO3,Left,12,,,,free (strapping pin); V1 board gauge SDA
+19,26,IO19,Left,13,,,,USB D- (board USB-C)
+20,28,IO20,Left,14,,,,USB D+ (board USB-C)
+0,30,IO0,Left,15,,,,free (BOOT button; strapping pin)
+18,32,RX1,Left,16,,,4G RXD,modem UART: ESP32 TX (modem RXD)
+17,34,TX1,Left,17,,,4G TXD,modem UART: ESP32 RX (modem TXD)
+VBAT,36,VBAT,Left,18,,,,
+GND,38,GND,Left,19,,,,
+4,,,TF card,1,,,SDMMC_CMD,free (TF card CMD; no card used)
+5,,,TF card,2,,,SDMMC_CLK,free (TF card CLK; no card used)
+6,,,TF card,3,,,SDMMC_DATA,free (TF card DATA; no card used)
+18,,,SIM7670G,1,,,UART_RXD,modem UART: ESP32 TX (modem RXD)
+17,,,SIM7670G,2,,,UART_TXD,modem UART: ESP32 RX (modem TXD)
+40,,,SIM7670G,3,,,RI,"modem RI (ring indicator, pulses low); PPK2 D5"
+45,,,SIM7670G,4,,,DTR,modem DTR (LOW = keep modem awake; strapping pin)
+19,,,SIM7670G,5,,,USB_DN,USB D- (board USB-C)
+20,,,SIM7670G,6,,,USB_DP,USB D+ (board USB-C)
+7,,,CAMERA,1,,,Y2,"LIS2DH12 motion INT1 (deep-sleep wake, active low); PPK2 D4"
+8,,,CAMERA,2,,,Y3,ignition / car-on sense (deep-sleep wake; LOW = on in fw); planned C3 5 V divider
+9,,,CAMERA,3,,,Y4,"planned C2: socket volts (ADC, 1M/150k divider)"
+10,,,CAMERA,4,,,Y5,planned C5 (optional): car battery volts from OBD pin 16 (ADC)
+11,,,CAMERA,5,,,Y6,planned: FOB_PWR (key fob power)
+12,,,CAMERA,6,,,Y7,planned: FOB_LOCK
+13,,,CAMERA,7,,,Y8,planned: FOB_UNLOCK
+14,,,CAMERA,8,,,Y9,PPK2 D0: phase code bit 0
+46,,,CAMERA,9,,,PCLK,free (TF card detect; strapping pin)
+42,,,CAMERA,10,,,VSYNC,PPK2 D3: phase code bit 3
+41,,,CAMERA,11,,,HREF,PPK2 D2: phase code bit 2
+39,,,CAMERA,12,,,XCLK,PPK2 D1: phase code bit 1
+16,,,CAMERA,13,,,SIO_CLK,"I2C SCL: MAX17048 gauge, SHT40, LIS2DH12"
+15,,,CAMERA,14,,,SIO_DAT,"I2C SDA: MAX17048 gauge, SHT40, LIS2DH12"
