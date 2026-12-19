@@ -565,7 +565,7 @@ class Store:
         """Parse runs without holding scan_lock, so other requests aren't held up."""
         return {n: self.get(n) for n in names}
 
-    def timeline(self, t0, t1, points, follow=None):
+    def timeline(self, t0, t1, points, follow=None, since=None):
         """follow: "slide" keeps the window's length and puts its end on the live file's newest
         row; "grow" moves only the end there. The page's clock and the logger's lag play no part,
         so following never runs ahead of the data."""
@@ -578,9 +578,12 @@ class Store:
             names = self._overlapping(t0, t1, points)
         runs = self._load(names)
         with self.scan_lock:
-            return self._timeline(t0, t1, points, runs)
+            return self._timeline(t0, t1, points, runs, since)
 
-    def _timeline(self, t0, t1, points, runs=None):
+    def _timeline(self, t0, t1, points, runs=None, since=None):
+        """since (100 ms row windows only): just the points starting at or after this time, the
+        page's last point included (it may have grown), and no totals ("partial"). The page
+        appends them; points line up across requests because they're aligned to the file."""
         files = self.files()
         if not files:
             return {"rows": [], "files": [], "sessions": []}
@@ -592,6 +595,7 @@ class Store:
         acc = Acc()
         rows = []
         raw = bucket <= RAW_MAX_BUCKET_S
+        partial = raw and since is not None
         if raw:
             step = max(1, math.ceil(bucket / BIN_S))
             floors = []
@@ -602,8 +606,14 @@ class Store:
                     continue
                 a = run.anchor()
                 i0, i1 = run.index_range(t0 - a, t1 - a)
+                if partial:
+                    # A point starts at a + t[lo] - BIN_S; back to the start of its step.
+                    js = bisect.bisect_left(run.t, since - a + BIN_S - BIN_S / 2)
+                    i0 = max(i0, js - js % step)
+                    if i0 >= i1:
+                        continue
                 self._raw_rows(run, a, i0, i1, step, fi, rows, acc, entries)
-                if i1 > i0:
+                if i1 > i0 and not partial:
                     srt = sorted(run.mean[i0:i1])
                     floors.append((srt[len(srt) // 10], i1 - i0))
             if floors:
@@ -647,9 +657,10 @@ class Store:
             "files": [{"name": f["name"], "start": f["start"], "end": f["end"],
                        "has_logic": f["has_logic"]} for f in over],
             "rows": rows,
-            "summary": acc.summary(t0, t1),
-            "lane_totals": acc.lanes(has_logic, has_radio),
-            "phases": acc.phases(),
+            "partial": partial,
+            "summary": None if partial else acc.summary(t0, t1),
+            "lane_totals": None if partial else acc.lanes(has_logic, has_radio),
+            "phases": None if partial else acc.phases(),
         }
 
     @staticmethod
@@ -886,7 +897,8 @@ def make_handler(store, password, page_path):
                     return self._json(store.runs_list())
                 if u.path == "/api/timeline":
                     points = int(min(max(num("points") or 1200, 10), 5000))
-                    return self._json(store.timeline(num("t0"), num("t1"), points, q.get("follow")))
+                    return self._json(store.timeline(num("t0"), num("t1"), points, q.get("follow"),
+                                                     num("since")))
                 if u.path == "/api/wakes":
                     t0, t1 = num("t0"), num("t1")
                     if t0 is None or t1 is None or not 0 < t1 - t0 <= WAKES_MAX_S:

@@ -161,7 +161,10 @@ async function loadTimeline() {
   // S.view, and the older response is discarded so it can't put the old view back.
   if (S.busy) { S.again = true; return; }
   S.busy = true;
-  $("status").textContent = "loading…";
+  // Set by the follow timer: follow = "slide"/"grow"; since = only fetch points from there on.
+  let follow = S.follow, since = S.since;
+  S.follow = null; S.since = null;
+  if (since == null) $("status").textContent = "loading…";
   try {
     do {
       S.again = false;
@@ -171,11 +174,14 @@ async function loadTimeline() {
       }
       const q = new URLSearchParams({ points: points() });
       if (S.view) { q.set("t0", S.view[0]); q.set("t1", S.view[1]); }
-      if (S.follow) { q.set("follow", S.follow); S.follow = null; }
+      if (follow) q.set("follow", follow);
+      if (since != null) q.set("since", since);
       const tl = await api("/api/timeline?" + q);
-      if (S.again) continue;
-      S.tl = tl;
-      S.view = tl.view;
+      if (S.again) { follow = null; since = null; continue; }   // the view changed meanwhile
+      if (tl.partial && !mergeRows(tl, since)) { since = null; S.again = true; continue; }   // full load instead
+      if (!tl.partial) S.tl = tl;
+      follow = null; since = null;
+      S.view = S.tl.view;
       hideTip();   // the hovered row belonged to the old points
       $("status").textContent = "";
       render();
@@ -183,6 +189,19 @@ async function loadTimeline() {
   } catch (e) {
     $("status").innerHTML = `<span class="err">${esc(e.message)}</span>`;
   } finally { S.busy = false; }
+}
+
+// An incremental response: drop our points from `since` on (the last one may have grown), add
+// the new ones, drop those now left of the view. Totals and tiles stay until the next full load.
+// Returns false if the points wouldn't line up (point size or files changed): load in full.
+function mergeRows(tl, since) {
+  const old = S.tl;
+  if (!old || old.bucket_s !== tl.bucket_s || old.level !== tl.level
+      || old.files.map((f) => f.name).join() !== tl.files.map((f) => f.name).join()) return false;
+  const keep = old.rows.filter((r) => r[0] < since - 0.001 && r[0] + r[1] > tl.view[0]);
+  S.tl = Object.assign({}, old, { rows: keep.concat(tl.rows), view: tl.view, range: tl.range,
+    live_end: tl.live_end, files: tl.files });
+  return true;
 }
 
 function setView(t0, t1, mode = "custom") {
@@ -724,6 +743,11 @@ setInterval(async () => {
       // Session/all views grow; fixed-length views slide. The server puts the end on the newest
       // row (shifting by "now - newest row" ran a little further ahead of the data every tick).
       S.follow = S.mode === "session" || S.mode === "all" ? "grow" : "slide";
+      // Only the new points (from our last one) on most ticks; everything, with fresh totals,
+      // once a minute. Views on the per-minute index are cheap and always load in full.
+      const rows = tl.rows, last = rows[rows.length - 1];
+      S.followN = (S.followN || 0) + 1;
+      if (S.followN % 6 && tl.level.startsWith("100") && last) S.since = last[0];
       await loadTimeline();
     }
   } catch (e) { $("status").innerHTML = `<span class="err">${esc(e.message)}</span>`; }
