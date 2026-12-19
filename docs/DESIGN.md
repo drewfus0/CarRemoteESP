@@ -105,6 +105,55 @@ Your spare key has two parts: the **remote PCB** (lock/unlock radio) and a **tra
 
 Press timing: power on, wait 100 ms, press for 300 ms, release, wait 200 ms, power off. Rolling codes stay in sync because the fob always transmits within range of the car.
 
+### 2.3 Car wiring worksheet: socket power only (2026-12-19, README items C1–C5)
+
+This replaces the fuse tap, the PC817 ignition input and `CAR_EN` in the §2 diagram (NOTES 2026-12-08 review, §3). The accessory socket is off when the car is off, so the device can't drain the car battery and needs no low-voltage cutoff. Not built or measured yet.
+
+```
+Socket plug (+ tip, 2 A fuse)──[SS34]──┬──[SMBJ24A]──GND
+                                       ├──100µF 35V──GND
+                                       ├──1MΩ──┬──150kΩ──GND        → GPIO 9 (header right 23)  socket volts
+                                       │      └──100nF──GND
+                                       └──D36V28F5 VIN   (EN not connected = on)
+                                            5V OUT──┬──USB-C pigtail → board USB-C
+                                                    └──100kΩ──┬──150kΩ──GND  → GPIO 8 (header right 21)  "car on" wake
+Socket plug (− sleeve) ─────────────── GND ── board GND (header right 37)
+Optional C5: OBD pin 16 ──1MΩ (at the OBD end)── wire ──┬──150kΩ──GND → GPIO 10 (header right 25)
+                                                        └──100nF──GND
+```
+
+**Step 0: measure first (C4).** Multimeter at the socket, nothing plugged in.
+- [ ] Key out, wait a few minutes: expect **0 V**. If it isn't, the socket is permanent 12 V and this plan changes.
+- [ ] Record volts at ACC (~12.4 V expected), ON, READY/running (~14 V expected), during idle-stop, and while cranking (the socket probably cuts out). These set the C2 thresholds.
+
+**Step 1: power path (C1).**
+- [ ] Socket plug with its own fuse, set to 2 A; short lead, red +, black −.
+- [ ] **SS34** in series on +, band towards the board (reverse polarity).
+- [ ] **SMBJ24A** from + to GND after the diode, band on +; then **100 µF 35 V** electrolytic.
+- [ ] **Pololu D36V28F5**: VIN, GND, 5V OUT. EN left unconnected (pulled up on the module).
+- [ ] Bench test on a 12–14 V supply before connecting the board: 5.0 V out. Reverse the supply: 0 V out, nothing warm.
+- [ ] Feed the board through a **USB-C pigtail** into its USB-C port, so the 5 V goes through the board's charger as now. Don't use the header 5V pin (right 35) until its connection is confirmed.
+
+**Step 2: socket-voltage sense (C2).**
+- [ ] 1 MΩ from + (after the diode) to the junction, 150 kΩ junction to GND, 100 nF across the 150 kΩ.
+- [ ] Junction to **GPIO 9 (header right 23, ADC1_CH8)**. Ratio 0.130: ~1.9 V at 14.5 V, ~3.1 V at 24 V. The 1 MΩ keeps spike currents in the µA range.
+- [ ] Bench check at 12.0 V and 14.0 V and note the pin voltage for calibration. It reads ~0.35 V low because of the diode; calibration covers that.
+
+**Step 3: instant "car on" wake (C3).**
+- [ ] 100 kΩ from the regulator's 5 V output, 150 kΩ to GND; junction (~3.0 V) to **GPIO 8 (header right 21, RTC GPIO)**, the old IGN pin.
+- [ ] With the car off the 150 kΩ holds the pin low and the divider draws nothing.
+
+**Step 4 (optional): car battery while parked (C5).**
+- [ ] Sense-only wire from **OBD pin 16** (permanent 12 V). Put the **1 MΩ at the OBD end** so the whole wire is current-limited if it chafes.
+- [ ] At the board: 150 kΩ and 100 nF to GND, junction to **GPIO 10 (header right 25, ADC1_CH9)**. ~10 µA.
+- [ ] Socket ground only; no second ground from OBD pins 4/5.
+
+**Step 5: firmware and car.**
+- [ ] **FW** ADC reads on GPIO 9/10, wake on GPIO 8 high, thresholds > ~9 V = ACC and > ~13.2 V = running (from Step 0), and drop the `ign` setting's dependence on the old GPIO8 input.
+- [ ] Test in the car, then the 2-week Phase 5 trial.
+
+**Parts:** SS34, SMBJ24A, 100 µF 35 V electrolytic, Pololu D36V28F5, 1 MΩ ×2, 150 kΩ ×3, 100 kΩ, 100 nF ×2, fused socket plug, USB-C pigtail.
+
 ---
 
 ## 3. Power design and budget

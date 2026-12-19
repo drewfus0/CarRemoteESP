@@ -56,7 +56,7 @@ firebase deploy --only database,hosting
 
 Board setup for low sleep current: DIP switches **CAM, HUB, 4G off; USB on**, camera unplugged (the modem is powered from GPIO21 on demand). See PHASE2.md.
 
-## Status (2026-12-13)
+## Status (2026-12-19)
 
 ### Done
 - **Phase 0, bench bring-up (2026-11-09):** board, SIM, Cat-1 data, GNSS all pass. SIM roams on Vodafone (505-03); it has also used Telstra (505-01).
@@ -111,7 +111,7 @@ The direction is set by [docs/NOTES.md](docs/NOTES.md) (2026-12-07 notes and the
 - [ ] B5 **FW/WEB** Phase 4 signed commands: browser ECDSA P-256 key (WebCrypto, non-extractable), signed `{seq, action, exp}`, device verification, rate limits, bad-signature alert. Test with `ping` / `locate`.
 - [ ] B6 **FW** Lock/unlock driver for the chosen method; unlock always allowed within a window after a remote lock; refuse lock on low battery.
 
-**C. Car power and sensing (NOTES §3; replaces the PC817 ignition input and the Phase 6 hardwire)**
+**C. Car power and sensing (NOTES §3; replaces the PC817 ignition input and the Phase 6 hardwire). Step-by-step wiring worksheet with pins and parts: [DESIGN.md §2.3](docs/DESIGN.md).**
 - [ ] C1 **HW** Socket plug with a short 12 V lead into a small board: 5 V regulator, TVS, fuse, and a divider to the ESP32 ADC.
 - [ ] C2 **FW** Socket voltage reading: > ~9 V = ACC on, > ~13.2 V = engine running. Drop the `ign` setting's dependence on GPIO8.
 - [ ] C3 **HW/FW** Instant "car on" wake: divider from the board's USB 5 V into an RTC GPIO.
