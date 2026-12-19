@@ -34,6 +34,16 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+# numpy is optional: with it, points and totals are built with array operations (much less CPU
+# on the Pi); without it, the standard-library code below does the same. PPK_WEB_NUMPY=0 turns
+# it off (for comparing the two).
+np = None
+if os.environ.get("PPK_WEB_NUMPY", "1") != "0":
+    try:
+        import numpy as np
+    except ImportError:
+        pass
+
 BIN_S = 0.1
 PHASES = ["Off", "Boot", "Wifi", "Lte", "Gnss", "Send", "Ota", "Live", "Ok", "OkCell", "Queued",
           "Fail", "LowBatt", "MotionCheck", "Tracking", "NoLink"]   # 13-15: firmware 0.27+
@@ -617,10 +627,14 @@ class Store:
                     i0 = max(i0, js - js % step)
                     if i0 >= i1:
                         continue
-                self._raw_rows(run, a, i0, i1, step, fi, rows, acc, entries)
+                (self._raw_rows_np if np else self._raw_rows)(run, a, i0, i1, step, fi, rows, acc, entries)
                 if i1 > i0 and not partial:
-                    srt = sorted(run.mean[i0:i1])
-                    floors.append((srt[len(srt) // 10], i1 - i0))
+                    if np:
+                        k = (i1 - i0) // 10
+                        p10 = float(np.partition(np.frombuffer(run.mean[i0:i1], np.float32), k)[k])
+                    else:
+                        p10 = sorted(run.mean[i0:i1])[(i1 - i0) // 10]
+                    floors.append((p10, i1 - i0))
             if floors:
                 acc.floor_exact = min(floors, key=lambda x: -x[1])[0]
             acc.entries = entries
@@ -735,8 +749,8 @@ class Store:
             sl = ms[r0:r1]
             if logic:
                 seg = ph[r0:r1]
-                codes = {c: seg.count(c) for c in set(seg)}
-                dom = max(codes, key=codes.get)
+                codes = {c: seg.count(c) for c in sorted(set(seg))}
+                dom = max(codes, key=codes.get)     # ties: the lowest code (as the numpy path)
                 ic, rc, uc = il.count(1, r0, r1), rl.count(1, r0, r1), unlf.count(1, r0, r1)
             else:
                 codes, dom, ic, rc, uc = {}, 0, 0, 0, 0
@@ -745,6 +759,85 @@ class Store:
                         + lane_fracs_codes(k, codes, awf.count(1, r0, r1), ic, rc, uc, logic,
                                            gn.count(1, r0, r1) if radio else 0,
                                            wn.count(1, r0, r1) if radio else 0))
+
+    @staticmethod
+    def _raw_rows_np(run, a, i0, i1, step, fi, rows, acc, entries):
+        """_raw_rows with numpy: the same totals and points (checked equal), as array operations.
+        Slices of the run's arrays are copied before numpy sees them, so the live run can keep
+        growing (an array.array can't resize while a numpy view of it exists)."""
+        if i1 <= i0:
+            return
+        n = i1 - i0
+        f8 = lambda arr, dt: np.frombuffer(arr[i0:i1], dt).astype(np.float64)
+        ms, xs = f8(run.mean, np.float32), f8(run.mx, np.float32)
+        logic, radio = run.has_logic, run.has_radio
+        aw = ms > AWAKE_MA
+        acc.n += n
+        acc.sum += float(ms.sum())
+        acc.mx = max(acc.mx, float(xs.max()))
+        acc.awake_n += int(aw.sum())
+        acc.awake_sum += float(ms[aw].sum())
+        # Point edges, aligned to whole steps of the file (relative to i0).
+        start = i0 - (i0 % step)
+        edges = np.maximum(np.arange(start, i1, step), i0) - i0
+        k = np.diff(np.append(edges, n))
+        red = lambda ufunc, arr: ufunc.reduceat(arr, edges)
+        L = len(LANES)
+        lanes = np.zeros((L, len(edges)), np.int64)
+        lanes[_LANE_AT["awake"]] = red(np.add, aw.astype(np.int32))
+        if logic:
+            ph = np.frombuffer(run.phase[i0:i1], np.int8).astype(np.int64)
+            il = np.frombuffer(run.int_low[i0:i1], np.int8).astype(np.int32)
+            rl = np.frombuffer(run.ri_low[i0:i1], np.int8).astype(np.int32)
+            present = np.unique(ph)
+            cnt = np.bincount(ph, minlength=int(present.max()) + 1)
+            sums = np.bincount(ph, weights=ms, minlength=len(cnt))
+            first = np.ones(n, bool)
+            first[1:] = ph[1:] != ph[:-1]                       # first row of each run of a code
+            runs_ = np.bincount(ph[first], minlength=len(cnt))
+            per_code = []                                       # (code, counts per point)
+            for c in present.tolist():
+                m = ph == c
+                s = acc.codes.get(c)
+                if s is None:
+                    s = acc.codes[c] = [0, 0.0, 0.0]
+                s[0] += int(cnt[c])
+                s[1] += float(sums[c])
+                s[2] = max(s[2], float(xs[m].max()))
+                entries[c] = entries.get(c, 0) + int(runs_[c])
+                pc = red(np.add, m.astype(np.int32))
+                per_code.append((c, pc))
+                li = _CODE_LANE.get(c)
+                if li is not None:
+                    lanes[li] += pc
+            unl = (ph == 0) & aw
+            acc.int_n += int(il.sum())
+            acc.ri_n += int(rl.sum())
+            acc.unl_n += int(unl.sum())
+            lanes[_LANE_AT["nophase"]] = red(np.add, unl.astype(np.int32))
+            lanes[_LANE_AT["motion"]] = red(np.add, il)
+            lanes[_LANE_AT["modem"]] = k - red(np.add, rl)
+            # Dominant code per point; ties go to the lowest code, as in _raw_rows.
+            codes_arr = np.array([c for c, _ in per_code])
+            dom = codes_arr[np.argmax(np.vstack([pc for _, pc in per_code]), axis=0)].tolist()
+        else:
+            dom = [0] * len(edges)
+        if radio:
+            gn = np.frombuffer(run.gnss_on[i0:i1], np.int8).astype(np.int32)
+            wn = np.frombuffer(run.wifi_on[i0:i1], np.int8).astype(np.int32)
+            acc.gnss_n += int(gn.sum())
+            acc.wifi_n += int(wn.sum())
+            lanes[_LANE_AT["gnss_on"]] = red(np.add, gn)
+            lanes[_LANE_AT["wifi_on"]] = red(np.add, wn)
+        # Rounded with Python's round(), so the numbers match the standard-library path exactly.
+        starts = (a + np.frombuffer(run.t[i0:i1], np.float64)[edges] - BIN_S).tolist()
+        means = (red(np.add, ms) / k).tolist()
+        mins, maxs, ks = red(np.minimum, ms).tolist(), red(np.maximum, xs).tolist(), k.tolist()
+        fr = lanes.T.tolist()
+        for j, kj in enumerate(ks):
+            rows.append([round(starts[j], 2), round(kj * BIN_S, 1), round(means[j], 3), round(mins[j], 3),
+                         round(maxs[j], 1), kj, dom[j], fi]
+                        + [0.0 if x == 0 else 1.0 if x == kj else round(x / kj, 3) for x in fr[j]])
 
     def wakes(self, t0, t1):
         with self.scan_lock:
@@ -968,6 +1061,7 @@ def main():
     threading.Thread(target=store.scan_forever, daemon=True).start()
     srv = ThreadingHTTPServer((args.host, args.port), make_handler(store, args.password, page))
     srv.daemon_threads = True
+    print(f"ppk_web: numpy {np.__version__ if np else 'not used (standard library only)'}", flush=True)
     print(f"ppk_web: {runs_dir} on http://{args.host}:{args.port}"
           f"{' (password on)' if args.password else ''}", flush=True)
     try:
