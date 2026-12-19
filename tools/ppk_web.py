@@ -565,9 +565,16 @@ class Store:
         """Parse runs without holding scan_lock, so other requests aren't held up."""
         return {n: self.get(n) for n in names}
 
-    def timeline(self, t0, t1, points):
+    def timeline(self, t0, t1, points, follow=None):
+        """follow: "slide" keeps the window's length and puts its end on the live file's newest
+        row; "grow" moves only the end there. The page's clock and the logger's lag play no part,
+        so following never runs ahead of the data."""
         with self.scan_lock:
             self.update_live()
+            if follow in ("slide", "grow") and t0 is not None and t1 is not None and t1 > t0:
+                live = next((f for f in self.files() if f["name"] == self.live_name), None)
+                if live:
+                    t0, t1 = (live["end"] - (t1 - t0) if follow == "slide" else t0), live["end"]
             names = self._overlapping(t0, t1, points)
         runs = self._load(names)
         with self.scan_lock:
@@ -879,7 +886,7 @@ def make_handler(store, password, page_path):
                     return self._json(store.runs_list())
                 if u.path == "/api/timeline":
                     points = int(min(max(num("points") or 1200, 10), 5000))
-                    return self._json(store.timeline(num("t0"), num("t1"), points))
+                    return self._json(store.timeline(num("t0"), num("t1"), points, q.get("follow")))
                 if u.path == "/api/wakes":
                     t0, t1 = num("t0"), num("t1")
                     if t0 is None or t1 is None or not 0 < t1 - t0 <= WAKES_MAX_S:

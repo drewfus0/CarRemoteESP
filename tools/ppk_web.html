@@ -171,6 +171,7 @@ async function loadTimeline() {
       }
       const q = new URLSearchParams({ points: points() });
       if (S.view) { q.set("t0", S.view[0]); q.set("t1", S.view[1]); }
+      if (S.follow) { q.set("follow", S.follow); S.follow = null; }
       const tl = await api("/api/timeline?" + q);
       if (S.again) continue;
       S.tl = tl;
@@ -720,10 +721,9 @@ setInterval(async () => {
     const tl = S.tl;
     if (!$("follow").checked || !tl || !tl.live_end || S.drag || S.pan || S.busy) return;
     if (S.view[1] >= tl.live_end - Math.max(60, tl.bucket_s * 2)) {
-      const now = Date.now() / 1000, d = Math.max(0, now - tl.live_end);
-      // Session/all views grow; fixed-length views slide.
-      if (S.mode === "session" || S.mode === "all") S.view = [S.view[0], now];
-      else S.view = [S.view[0] + d, S.view[1] + d];
+      // Session/all views grow; fixed-length views slide. The server puts the end on the newest
+      // row (shifting by "now - newest row" ran a little further ahead of the data every tick).
+      S.follow = S.mode === "session" || S.mode === "all" ? "grow" : "slide";
       await loadTimeline();
     }
   } catch (e) { $("status").innerHTML = `<span class="err">${esc(e.message)}</span>`; }
