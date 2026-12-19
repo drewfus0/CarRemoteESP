@@ -361,7 +361,7 @@ Published for OTA 2026-12-19 (1009 KB, 64 chunks; replaces 0.25), not installed.
 
 **P5 (hardware, not started):** active external GPS antenna and a cold-start time-to-fix test against the 45 s parked timeout. A-GPS (`AT+CAGPS`) has been asked on trips since 0.22 but isn't used on parked fixes, where the modem has no data link on Wi-Fi.
 
-## PPK2 phase codes 13-15 and viewer lanes (2026-12-19, firmware: next version after 0.26)
+## PPK2 phase codes 13-15 and viewer lanes (2026-12-19, firmware 0.27)
 From the PPK2 log of 12-19 20:36-22:31 (two drive legs, 66.4 mAh): the Components lanes followed the LED, not the board.
 - The **motion check** (`confirmMotion`, 30 s at ~41 mA) runs before `led(Led::Boot)`, so it had phase code 0: awake with no lane (20:44, 21:09, 21:38).
 - While **tracking**, the LED holds the last result (OkCell), so ~35 min of driving showed as "Result" and the GNSS lane was nearly empty although GNSS was on throughout.
@@ -373,3 +373,8 @@ Firmware (in the working tree, not in 0.26 as published; ships with the next ver
 Viewer (`tools/ppk_web.py`/`.html`): lanes renamed and reordered; new "Awake, no phase" (awake with code 0: catches any step still unlabelled), Motion check and Tracking lanes; NoLink joins Result; RI shown inverted as "Modem on (RI high)". Index version 3 (the per-minute index rebuilds once). Scroll on the current graph zooms around the pointer; single 100 ms rows get dots; the tooltip no longer shows the old point's duration after a zoom. Older logs still show tracking as Result.
 
 **Radio markers on D6/D7 (same firmware):** the phase code shows one step at a time, so Wi-Fi looked off during Send and GNSS off while tracking. Two free header pins now carry radio levels that can overlap the phase: **GPIO1 (header left 20) → PPK2 D6 = GNSS on** (follows `gnssOn`; every change goes through `setGnssFlag`) and **GPIO2 (left 16) → D7 = Wi-Fi on** (set when `wifilink::connect` or a scan turns the radio on, cleared in `wifilink::off`). Both held low in deep sleep. Neither is a strapping pin or used by the app (GPIO2 is the V1 board's gauge SCL, only probed by the bringup console). `ppk_log.py` adds `gnss_on` and `wifi_on` columns (1 if high at any point in the 100 ms bin; bits 0x40/0x80) and prints on-time and mAh for each; the logger on the Pi needs restarting to pick it up. The viewer adds "GNSS on (D6)" and "Wi-Fi on (D7)" lanes when a file has the columns (index version 4). Modem power is still read from RI.
+
+## Firmware `phase2.5-0.27` (2026-12-20): PPK2 logic markers
+Built and published for OTA 2026-12-20 (1033168 bytes, 64 chunks, sha256 b3aaa8a0...; the device was running 0.26). Not installed yet. Contents: the phase codes 13-15 and the GNSS-on (GPIO1 → D6) / Wi-Fi-on (GPIO2 → D7) markers above; nothing else changed from 0.26. No current cost (GPIO writes only).
+
+**To test (PPK2 rig, D6/D7 wired):** after the install, a Wi-Fi check-in shows "Wi-Fi on (D7)" from the connect until sleep, covering Send and Result; a parked GPS try or a drive shows "GNSS on (D6)" for as long as GNSS is powered; a drive shows Tracking between reports instead of Result; a motion wake shows "Motion check" (no more "Awake, no phase" there); a check-in with no link ends in NoLink.
