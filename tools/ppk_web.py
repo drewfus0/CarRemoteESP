@@ -63,7 +63,8 @@ SESSION_GAP_S = 24 * 3600  # files further apart than this start a new session (
 WAKES_MAX_S = 36 * 3600
 LIVE_S = 30              # a file written within this many seconds is live
 INDEX_WRITE_S = 600      # the live file's index is saved at most this often (SD card wear)
-CACHE_RUNS = 2           # parsed runs kept in memory besides the live one (35 h is ~25 MB)
+CACHE_ROWS = 2_500_000   # parsed runs kept in memory besides the live one, by total 100 ms rows
+                         # (~21 bytes a row: ~50 MB; a 35 h file is 1.26 M rows). At least one is kept.
 SCAN_S = 60
 AUTH_FAILS = 20          # wrong passwords allowed per AUTH_WINDOW_S (from everyone: behind Caddy and
 AUTH_WINDOW_S = 60       # playit every client is 127.0.0.1), then all logins wait out the window
@@ -442,7 +443,9 @@ class Store:
             else:
                 run = self.runs.pop(name, None) or Run(os.path.join(self.dir, name))
                 self.runs[name] = run
-                while len(self.runs) > CACHE_RUNS:
+                # Evict the least recently used until under budget (a window over several short
+                # files, e.g. after power cuts, used to re-parse one of them on every request).
+                while len(self.runs) > 1 and sum(len(r.t) for r in self.runs.values()) > CACHE_ROWS:
                     self.runs.popitem(last=False)
         return run.refresh()
 
@@ -576,6 +579,9 @@ class Store:
                 if live:
                     t0, t1 = (live["end"] - (t1 - t0) if follow == "slide" else t0), live["end"]
             names = self._overlapping(t0, t1, points)
+            if since is not None:   # incremental: only the files that hold the new points
+                ends = {f["name"]: f["end"] for f in self.files()}
+                names = [n for n in names if ends.get(n, 0) >= since]
         runs = self._load(names)
         with self.scan_lock:
             return self._timeline(t0, t1, points, runs, since)
@@ -601,6 +607,8 @@ class Store:
             floors = []
             entries = {}
             for fi, f in enumerate(over):
+                if partial and f["end"] < since:
+                    continue            # nothing new in it; don't load it
                 run = (runs or {}).get(f["name"]) or self.get(f["name"])
                 if run is None:
                     continue
