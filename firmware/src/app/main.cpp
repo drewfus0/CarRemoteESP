@@ -2025,7 +2025,7 @@ static void parkedCheckIn() {
 // it; a knock on the desk or a door closing doesn't. 0.20: the events must also spread over
 // MOTION_CONFIRM_SPAN_S, and the log gives the peak change in acceleration for tuning.
 static bool confirmMotion() {
-  statusled::phase(Led::MotionCheck);  // PPK2 logic port only; the LED stays dark
+  led(Led::MotionCheck);  // orange (0.28; was dark), and code 13 on the PPK2 logic port
   sensors.armMotion(MOTION_THRESHOLD_MG, MOTION_DURATION_SAMPLES);  // clears the latch, re-references the high-pass filter
   uint8_t events = 0;
   uint32_t t0 = millis(), firstMs = 0;

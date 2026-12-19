@@ -15,12 +15,13 @@
 //   Queued    yellow, 2 blinks   report failed, the point is kept for the next one
 //   Fail      red, 2 blinks      report failed and nothing could be kept (no clock yet)
 //   LowBatt   red, 3 quick       going into shutdown sleep (battery low)
+//   MotionCheck orange           woke on motion, watching the accelerometer (radios off, up to 30 s)
 //
 // Result patterns play once and then hold their colour; Ota repeats until the state changes.
 // Blink counts differ between ok and fail so they can be told apart without the colour.
 // Each state's number is also written to PIN_PHASE (4 bits) for the PPK2 logic port.
-// The last three are phase codes only (statusled::phase), for steps the LED doesn't show:
-//   MotionCheck  13  watching the accelerometer after a motion wake (before Boot)
+// MotionCheck (13) is a normal state since 0.28 (orange); the last two are phase codes only
+// (statusled::phase), for steps the LED doesn't show:
 //   Tracking     14  awake mode between reports; the LED keeps the last result's colour
 //   NoLink       15  check-in failed to get a link (Wi-Fi and LTE); shutting down for sleep
 enum class Led : uint8_t { Off, Boot, Wifi, Lte, Gnss, Send, Ota, Live, Ok, OkCell, Queued, Fail, LowBatt,

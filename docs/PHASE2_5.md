@@ -30,7 +30,7 @@ Other B and C items (signed commands, data budget, page charts, modem power GPIO
 
 **Test:** watch the LED through a check-in: blue → brief green → off. It stays off during sleep.
 
-**Since 0.18:** one colour per phase (`src/app/status_led.h` has the table). Dim white on wake, cyan while joining Wi-Fi, blue for modem power-up and LTE attach, yellow while waiting for a GNSS fix, white while sending, blinking magenta during OTA. Results: green with one blink = sent over Wi-Fi; green then a blue blip = sent over cellular; yellow with two blinks = failed but the point is kept for later; red with two blinks = failed and nothing could be kept; three quick red blinks = going into shutdown sleep. Live mode stays dim purple. Result patterns play once (~0.8 s before sleep), then hold their colour while awake.
+**Since 0.18:** one colour per phase (`src/app/status_led.h` has the table). Dim white on wake, cyan while joining Wi-Fi, blue for modem power-up and LTE attach, yellow while waiting for a GNSS fix, white while sending, blinking magenta during OTA. Results: green with one blink = sent over Wi-Fi; green then a blue blip = sent over cellular; yellow with two blinks = failed but the point is kept for later; red with two blinks = failed and nothing could be kept; three quick red blinks = going into shutdown sleep. Live mode stays dim purple. Since 0.28 a motion wake shows solid orange while it watches the accelerometer (up to 30 s, radios off); dark again if it wasn't a drive. Result patterns play once (~0.8 s before sleep), then hold their colour while awake.
 
 ---
 

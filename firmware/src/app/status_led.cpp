@@ -36,8 +36,8 @@ const Look LOOKS[] = {
     /* Queued  */ {{20, 20, 0}, {0, 0, 0}, "AA.AA...", false},
     /* Fail    */ {{40, 0, 0}, {0, 0, 0}, "AA.AA...", false},
     /* LowBatt */ {{40, 0, 0}, {0, 0, 0}, "A.A.A...", false},
+    /* MotionCheck */ {{40, 8, 0}, {0, 0, 0}, "", false},  // orange
     // Phase codes only (statusled::phase); dark if ever passed to set().
-    /* MotionCheck */ {{0, 0, 0}, {0, 0, 0}, "", false},
     /* Tracking    */ {{0, 0, 0}, {0, 0, 0}, "", false},
     /* NoLink      */ {{0, 0, 0}, {0, 0, 0}, "", false},
 };
