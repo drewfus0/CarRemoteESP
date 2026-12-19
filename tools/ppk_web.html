@@ -72,6 +72,7 @@ td.l, th.l { text-align: left; }
 tbody tr:hover { background: var(--select); }
 tr.ses td { background: var(--bg); font-weight: 600; }
 tr.click { cursor: pointer; }
+.ki { font-weight: normal; font-size: 11px; }
 td i.sw { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; }
 .err { color: #c62828; }
 </style>
@@ -94,7 +95,7 @@ td i.sw { display: inline-block; width: 10px; height: 10px; border-radius: 2px; 
   <div class="card">
     <h2>Current <span class="muted" id="curNote"></span></h2>
     <canvas id="cCur" height="280"></canvas>
-    <h2 style="margin-top:8px">Components <span class="muted">shaded by the share of each point's time; from the phase code on the PPK2 logic port (one phase at a time) and the current itself</span></h2>
+    <h2 style="margin-top:8px">Components <span class="muted"><b class="ki">&#9654;</b> phase: the step the firmware is on, one at a time (logic D0-D3) &nbsp; <b class="ki">&#9679;</b> state: on or off, can overlap anything (the current, logic D4-D7) &nbsp; shaded by the share of each point's time</span></h2>
     <canvas id="cLanes"></canvas>
   </div>
   <div class="card">
@@ -233,7 +234,7 @@ function renderTiles() {
 }
 
 // ---------- chart frame ----------
-const PAD = { l: 104, r: 12, t: 8, b: 22 };
+const PAD = { l: 124, r: 12, t: 8, b: 22 };
 const LANE_H = 16;
 
 function setupCanvas(cv, h) {
@@ -392,6 +393,18 @@ function laneList() {
   return S.tl.lanes.filter((l) => radio(l.key) ? S.tl.has_radio : (S.tl.has_logic || l.key === "awake"));
 }
 
+// Phase lanes get a step triangle, state lanes a dot (same as the key in the heading).
+function laneIcon(g, kind, cx, cy) {
+  g.save();
+  g.fillStyle = css("--text-secondary");
+  g.beginPath();
+  if (kind === "phase") { g.moveTo(cx - 3, cy - 4); g.lineTo(cx + 4, cy); g.lineTo(cx - 3, cy + 4); g.closePath(); }
+  else g.arc(cx, cy, 3.2, 0, Math.PI * 2);
+  g.fill();
+  g.restore();
+}
+const laneKind = (key) => ((S.tl.lanes.find((l) => l.key === key) || {}).kind === "phase" ? "&#9654;" : "&#9679;");
+
 function drawLanes() {
   const lanes = laneList();
   const h = lanes.length * LANE_H + PAD.b + 4;
@@ -405,6 +418,7 @@ function drawLanes() {
     g.fillStyle = css("--grid"); g.fillRect(PAD.l, y + LANE_H - 1, w - PAD.l - PAD.r, 1);
     g.fillStyle = css("--text-secondary"); g.textAlign = "right"; g.textBaseline = "middle";
     g.fillText(ln.name, PAD.l - 6, y + LANE_H / 2);
+    laneIcon(g, ln.kind, 8, y + LANE_H / 2);
     g.fillStyle = laneColor(ln.key);
     const c = col[ln.key];
     for (const r of rows) {
@@ -624,7 +638,7 @@ function renderTable() {
     const lt = S.tl.lane_totals;
     let html = `<p class="muted" style="margin:0 0 6px">Time and charge per component in this view. Wi-Fi … Result come from the firmware's phase code, which is one phase at a time, so they never overlap (GNSS searching while LTE is attached shows as whichever phase was set). Awake is from the current: 100 ms bins above 20 mA. Motion INT and Modem RI are the raw pin levels (low = active); RI also reads low whenever the modem is powered off or not driving it, so long RI-low stretches during sleep are not events. A true modem-power lane needs GPIO21 wired to logic D6.</p>` +
       table(["Component", "Time", "Share of time", "mAh", "Share of charge"],
-        lt.map((r) => ({ cells: [`<i class="sw" style="background:${laneColor(r.key)}"></i>${esc(r.name)}`, durText(r.time_s), `${fmt(r.share_time, 1)} %`,
+        lt.map((r) => ({ cells: [`<b class="ki muted">${laneKind(r.key)}</b> <i class="sw" style="background:${laneColor(r.key)}"></i>${esc(r.name)}`, durText(r.time_s), `${fmt(r.share_time, 1)} %`,
           r.mah == null ? "–" : fmt(r.mah, 3), r.share_charge == null ? "–" : `${fmt(r.share_charge, 1)} %`] })));
     const p = S.tl.phases;
     if (p) {

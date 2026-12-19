@@ -630,7 +630,10 @@ class Store:
             "view": [t0, t1], "range": [first, last], "bucket_s": bucket_s,
             "level": "100 ms rows" if raw else "per-minute index",
             "live_end": live["end"] if live else None,
-            "lanes": [{"key": l["key"], "name": l["name"]} for l in LANES],
+            # kind: "phase" = a step from the phase code (one at a time); "state" = an on/off
+            # level that can overlap anything (from the current or a logic pin).
+            "lanes": [{"key": l["key"], "name": l["name"], "kind": "phase" if "codes" in l else "state"}
+                      for l in LANES],
             "phases_names": PHASES, "has_logic": has_logic, "has_radio": has_radio,
             "cols": ["epoch", "dur_s", "mean_mA", "min_mA", "max_mA", "bins", "phase", "file"]
                     + [l["key"] for l in LANES],
